@@ -1,0 +1,56 @@
+{
+  "run_id": "2cfc7e99-108e-44cd-92bb-b77dad8b11d5",
+  "sources": [
+    {
+      "source_id": "tavily-1",
+      "url": "https://aws.amazon.com/cn/blogs/china/recommendation-eyebuydirect-ai-intelligent-practice",
+      "http_status": 200,
+      "page_title": "从“参数筛选”到“场景推荐”：EyeBuyDirect 与亚马逊云科技共创 AI 智能导购实践 | 亚马逊AWS官方博客",
+      "publication_date_rendered": [
+        "07 12月 2026"
+      ],
+      "term_presence": {
+        "EyeBuyDirect": true,
+        "处方": true,
+        "Guardrails": true
+      },
+      "cited": true,
+      "checked_at": "2026-12-07T18:48:30.579503+00:00",
+      "success": true
+    },
+    {
+      "source_id": "tavily-2",
+      "url": "https://aws.amazon.com/cn/blogs/china/ai-dlc-2-0-implementation-practice",
+      "http_status": 200,
+      "page_title": "紫讯 AI-DLC 2.0 落地实践：以 Multica 协作平台承接完整研发生命周期 | 亚马逊AWS官方博客",
+      "publication_date_rendered": [
+        "03 12月 2026"
+      ],
+      "term_presence": {
+        "Multica": true,
+        "AI-DLC": true
+      },
+      "cited": false,
+      "checked_at": "2026-12-07T18:48:30.462302+00:00",
+      "success": true
+    },
+    {
+      "source_id": "tavily-3",
+      "url": "https://aws.amazon.com/cn/blogs/china/validation-ai-dlc-kiro-build-web-engineering",
+      "http_status": 200,
+      "page_title": "从“只念对 12.6%”到可回归验证：运用 AI-DLC 方法论，用 Kiro 构建 Web 无障碍工程闭环 | 亚马逊AWS官方博客",
+      "publication_date_rendered": [
+        "03 12月 2026"
+      ],
+      "term_presence": {
+        "Kiro": true,
+        "无障碍": true
+      },
+      "cited": false,
+      "checked_at": "2026-12-07T18:48:30.683470+00:00",
+      "success": true
+    }
+  ],
+  "all_accessible": true,
+  "scope": "直接访问页面、标题日期与术语复核；企业宣传效果未独立实测。"
+}

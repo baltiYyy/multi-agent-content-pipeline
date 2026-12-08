@@ -1,0 +1,24 @@
+{
+  "checked_at": "2026-12-08T03:05:54.928336+00:00",
+  "browser": "Microsoft Edge via Playwright",
+  "live_download": {
+    "status": "succeeded",
+    "model": "deepseek-v4-pro",
+    "search": "tavily",
+    "run_id": "0f35ff07-e2b7-47c7-8aed-e1c82e195d2f",
+    "review_attempts": 1,
+    "elapsed_seconds": 81.81,
+    "usage": {
+      "calls": 8,
+      "input_tokens": 24631,
+      "output_tokens": 5374,
+      "total_tokens": 30005,
+      "calls_with_usage": 8
+    },
+    "sha256": "bd37f8d4e53b532131720d75ce1f1eddcaf8039c11dd04596ec0d8edc65b7980"
+  },
+  "baseline_uploaded_and_rendered": true,
+  "original_baseline_sha256": "cd5854c6bd2dd236dfcc19e1ccb6d1a76f76dad932c26b34f044ad7782e86798",
+  "mock_browser_completed": true,
+  "live_browser_completed": true
+}

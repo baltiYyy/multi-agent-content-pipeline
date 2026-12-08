@@ -1,0 +1,110 @@
+import argparse
+import asyncio
+import json
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from .config import Settings
+from .evaluation import evaluate
+from .models import ContentRequest, HumanDecision
+from .run_data import public_state, save_run
+from .workflow import ContentPipeline
+
+
+def parser() -> argparse.ArgumentParser:
+    root = argparse.ArgumentParser(description="四 Agent 内容生产；默认离线 Mock，不会真实发布")
+    commands = root.add_subparsers(dest="command", required=True)
+    for name in ("run", "evaluate"):
+        command = commands.add_parser(name)
+        command.add_argument("--llm-mode", choices=["mock", "real"])
+        command.add_argument("--search-mode", choices=["mock", "tavily"])
+        command.add_argument("--llm-provider", choices=["openai", "deepseek"])
+        command.add_argument("--output", type=Path, default=Path("runs") / f"{name}.json")
+        if name == "run":
+            command.add_argument("--category", required=True)
+            command.add_argument("--brief", default="制作实用短视频，明确事实与观点。")
+            command.add_argument("--audience", default="对该品类感兴趣的普通观众")
+            command.add_argument("--duration", type=int, default=60)
+            command.add_argument("--platforms", nargs="+", choices=["抖音", "小红书", "Bilibili"])
+            command.add_argument(
+                "--scenario",
+                choices=["pass", "reject_once", "always_reject"],
+                default="pass",
+                help="离线审核控制流场景",
+            )
+            command.add_argument("--on-review-limit", choices=["human", "fail"])
+            command.add_argument(
+                "--interactive", action="store_true", help="同进程输入人工决策并恢复"
+            )
+    return root
+
+
+async def execute(args) -> int:
+    overrides = {
+        key: getattr(args, key)
+        for key in ("llm_mode", "search_mode", "llm_provider")
+        if getattr(args, key) is not None
+    }
+    if getattr(args, "on_review_limit", None):
+        overrides["on_review_limit"] = args.on_review_limit
+    settings = Settings(**overrides)
+    if args.command == "evaluate":
+        report = await evaluate(settings)
+        save_run(args.output, report)
+        print(f"完成 {report['succeeded']}/{report['total']} 个品类，报告：{args.output.resolve()}")
+        return 0 if report["all_mechanical_checks_passed"] else 1
+    if settings.llm_mode == "real" and args.scenario != "pass":
+        raise ValueError("--scenario 仅适用于 Mock 模型")
+    pipeline = ContentPipeline(settings, mock_scenario=args.scenario)
+    request_args = {
+        "category": args.category,
+        "brief": args.brief,
+        "audience": args.audience,
+        "duration_seconds": args.duration,
+    }
+    if args.platforms:
+        request_args["platforms"] = args.platforms
+    state = await pipeline.run(ContentRequest(**request_args))
+    save_run(args.output, public_state(state))
+    while state["status"] == "awaiting_human" and args.interactive:
+        print(
+            "等待人工审核。输入 JSON，例如 "
+            '{"action":"revise","reviewer":"mentor","feedback":"请增加演示细节"}'
+        )
+        try:
+            # Blocking terminal input runs off the event loop.
+            raw = await asyncio.to_thread(input, "> ")
+            decision = HumanDecision.model_validate(json.loads(raw))
+        except (ValueError, ValidationError):
+            print("决策格式无效，请按 Schema 重试。")
+            continue
+        state = await pipeline.resume(state["run_id"], decision)
+        save_run(args.output, public_state(state))
+    print(
+        f"状态：{state['status']}；审核次数：{state['review_attempts']}；"
+        f"结果：{args.output.resolve()}"
+    )
+    if state["status"] == "awaiting_human":
+        print(
+            "内存检查点将在进程退出时释放；需继续审核时请使用 --interactive 或 Python 同实例 API。"
+        )
+        return 2
+    return 0 if state["status"] == "succeeded" else 1
+
+
+def main() -> int:
+    args = parser().parse_args()
+    try:
+        return asyncio.run(execute(args))
+    except (ValueError, ValidationError) as exc:
+        # Never print Pydantic input values or SecretStr validation context.
+        print(f"配置或输入无效（{type(exc).__name__}）。请检查参数、.env 与 .env.example。")
+        return 1
+    except (EOFError, KeyboardInterrupt):
+        print("用户结束交互，内存检查点已释放。")
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

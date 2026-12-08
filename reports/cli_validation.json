@@ -1,0 +1,56 @@
+{
+  "generated_at": "2026-12-08T04:05:29.256431+00:00",
+  "mode": "mock",
+  "cases": [
+    {
+      "case": "pass",
+      "expected_exit_code": 0,
+      "exit_code": 0,
+      "status": "succeeded",
+      "review_attempts": 1,
+      "passed": true
+    },
+    {
+      "case": "reject_once",
+      "expected_exit_code": 0,
+      "exit_code": 0,
+      "status": "succeeded",
+      "review_attempts": 2,
+      "passed": true
+    },
+    {
+      "case": "review_limit",
+      "expected_exit_code": 1,
+      "exit_code": 1,
+      "status": "failed",
+      "review_attempts": 3,
+      "passed": true
+    },
+    {
+      "case": "human_wait",
+      "expected_exit_code": 2,
+      "exit_code": 2,
+      "status": "awaiting_human",
+      "review_attempts": 3,
+      "passed": true
+    },
+    {
+      "case": "human_approve",
+      "expected_exit_code": 0,
+      "exit_code": 0,
+      "status": "succeeded",
+      "review_attempts": 3,
+      "passed": true
+    },
+    {
+      "case": "human_abort",
+      "expected_exit_code": 1,
+      "exit_code": 1,
+      "status": "cancelled",
+      "review_attempts": 3,
+      "passed": true
+    }
+  ],
+  "passed": true,
+  "scope": "Mock CLI subprocess regression; only outcomes are included in the public report."
+}

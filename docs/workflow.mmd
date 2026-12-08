@@ -1,0 +1,44 @@
+---
+config:
+  flowchart:
+    curve: linear
+---
+graph TD;
+	__start__([<p>__start__</p>]):::first
+	topic(topic)
+	script(script)
+	review(review)
+	prepare_human(prepare_human)
+	human(human)
+	limit_failed(limit_failed)
+	finish(finish)
+	distribute(distribute)
+	douyin(douyin)
+	xiaohongshu(xiaohongshu)
+	bilibili(bilibili)
+	__end__([<p>__end__</p>]):::last
+	__start__ --> topic;
+	bilibili --> finish;
+	distribute --> bilibili;
+	distribute --> douyin;
+	distribute --> xiaohongshu;
+	douyin --> finish;
+	human -.-> distribute;
+	human -.-> finish;
+	human -.-> script;
+	limit_failed --> finish;
+	prepare_human --> human;
+	review -.-> distribute;
+	review -.-> finish;
+	review -.-> limit_failed;
+	review -.-> prepare_human;
+	review -.-> script;
+	script -.-> finish;
+	script -.-> review;
+	topic -.-> finish;
+	topic -.-> script;
+	xiaohongshu --> finish;
+	finish --> __end__;
+	classDef default fill:#f2f0ff,line-height:1.2
+	classDef first fill-opacity:0
+	classDef last fill:#bfb6fc

@@ -1,0 +1,371 @@
+{
+  "generated_at": "2026-12-08T03:00:28.081096+00:00",
+  "baseline_sha256": "cd5854c6bd2dd236dfcc19e1ccb6d1a76f76dad932c26b34f044ad7782e86798",
+  "runs": {
+    "real_run": {
+      "run_id": "2cfc7e99-108e-44cd-92bb-b77dad8b11d5",
+      "provider": "deepseek",
+      "requested_model": "deepseek-v4-pro",
+      "status": "succeeded",
+      "duration_seconds": 60,
+      "shot_count": 6,
+      "elapsed_seconds": 44.172,
+      "content_reviews": 1,
+      "retrieved_sources": 3,
+      "cited_urls": [
+        "https://aws.amazon.com/cn/blogs/china/recommendation-eyebuydirect-ai-intelligent-practice"
+      ],
+      "same_cited_urls_as_baseline": true,
+      "source_context_characters": 64550,
+      "source_raw_characters": 64550,
+      "review_scores": {
+        "relevance": 5,
+        "structure": 5,
+        "logic": 5,
+        "pacing": 4,
+        "audience": 5,
+        "facts_safety": 5
+      },
+      "platforms": [
+        "抖音",
+        "小红书",
+        "Bilibili"
+      ],
+      "platform_published": false,
+      "usage": {
+        "calls": 6,
+        "input_tokens": 213380,
+        "output_tokens": 3956,
+        "total_tokens": 217336,
+        "calls_with_usage": 6
+      },
+      "decrease_vs_baseline_percent": {
+        "input_tokens": 0.0,
+        "output_tokens": 0.0,
+        "total_tokens": 0.0
+      },
+      "agent_usage": {
+        "topic": {
+          "calls": 1,
+          "input_tokens": 34530,
+          "output_tokens": 539,
+          "total_tokens": 35069,
+          "calls_with_usage": 1
+        },
+        "script": {
+          "calls": 1,
+          "input_tokens": 35601,
+          "output_tokens": 851,
+          "total_tokens": 36452,
+          "calls_with_usage": 1
+        },
+        "review": {
+          "calls": 1,
+          "input_tokens": 36027,
+          "output_tokens": 706,
+          "total_tokens": 36733,
+          "calls_with_usage": 1
+        },
+        "distribution": {
+          "calls": 3,
+          "input_tokens": 107222,
+          "output_tokens": 1860,
+          "total_tokens": 109082,
+          "calls_with_usage": 3
+        }
+      }
+    },
+    "optimized_real_run": {
+      "run_id": "8b01675f-c3f7-44a8-a3da-77037f302dbf",
+      "provider": "deepseek",
+      "requested_model": "deepseek-v4-pro",
+      "status": "succeeded",
+      "duration_seconds": 60,
+      "shot_count": 6,
+      "elapsed_seconds": 56.31,
+      "content_reviews": 1,
+      "retrieved_sources": 3,
+      "cited_urls": [
+        "https://aws.amazon.com/cn/blogs/china/recommendation-eyebuydirect-ai-intelligent-practice"
+      ],
+      "same_cited_urls_as_baseline": true,
+      "source_context_characters": 9473,
+      "source_raw_characters": 64550,
+      "review_scores": {
+        "relevance": 5,
+        "structure": 5,
+        "logic": 5,
+        "pacing": 5,
+        "audience": 5,
+        "facts_safety": 5
+      },
+      "platforms": [
+        "抖音",
+        "小红书",
+        "Bilibili"
+      ],
+      "platform_published": false,
+      "usage": {
+        "calls": 7,
+        "input_tokens": 21245,
+        "output_tokens": 4419,
+        "total_tokens": 25664,
+        "calls_with_usage": 7
+      },
+      "decrease_vs_baseline_percent": {
+        "input_tokens": 90.04,
+        "output_tokens": -11.7,
+        "total_tokens": 88.19
+      },
+      "agent_usage": {
+        "topic": {
+          "calls": 1,
+          "input_tokens": 6429,
+          "output_tokens": 445,
+          "total_tokens": 6874,
+          "calls_with_usage": 1
+        },
+        "script": {
+          "calls": 1,
+          "input_tokens": 3344,
+          "output_tokens": 828,
+          "total_tokens": 4172,
+          "calls_with_usage": 1
+        },
+        "review": {
+          "calls": 2,
+          "input_tokens": 7420,
+          "output_tokens": 1529,
+          "total_tokens": 8949,
+          "calls_with_usage": 2
+        },
+        "distribution": {
+          "calls": 3,
+          "input_tokens": 4052,
+          "output_tokens": 1617,
+          "total_tokens": 5669,
+          "calls_with_usage": 3
+        }
+      }
+    },
+    "optimized_final_run": {
+      "run_id": "966e323e-687d-46ed-8e1c-6d839f5e1c8a",
+      "provider": "deepseek",
+      "requested_model": "deepseek-v4-pro",
+      "status": "succeeded",
+      "duration_seconds": 60,
+      "shot_count": 6,
+      "elapsed_seconds": 49.57,
+      "content_reviews": 1,
+      "retrieved_sources": 3,
+      "cited_urls": [
+        "https://aws.amazon.com/cn/blogs/china/recommendation-eyebuydirect-ai-intelligent-practice"
+      ],
+      "same_cited_urls_as_baseline": true,
+      "source_context_characters": 9473,
+      "source_raw_characters": 64550,
+      "review_scores": {
+        "relevance": 5,
+        "structure": 5,
+        "logic": 5,
+        "pacing": 5,
+        "audience": 5,
+        "facts_safety": 5
+      },
+      "platforms": [
+        "抖音",
+        "小红书",
+        "Bilibili"
+      ],
+      "platform_published": false,
+      "usage": {
+        "calls": 6,
+        "input_tokens": 17744,
+        "output_tokens": 3871,
+        "total_tokens": 21615,
+        "calls_with_usage": 6
+      },
+      "decrease_vs_baseline_percent": {
+        "input_tokens": 91.68,
+        "output_tokens": 2.15,
+        "total_tokens": 90.05
+      },
+      "agent_usage": {
+        "topic": {
+          "calls": 1,
+          "input_tokens": 6429,
+          "output_tokens": 413,
+          "total_tokens": 6842,
+          "calls_with_usage": 1
+        },
+        "script": {
+          "calls": 1,
+          "input_tokens": 3367,
+          "output_tokens": 971,
+          "total_tokens": 4338,
+          "calls_with_usage": 1
+        },
+        "review": {
+          "calls": 1,
+          "input_tokens": 3875,
+          "output_tokens": 783,
+          "total_tokens": 4658,
+          "calls_with_usage": 1
+        },
+        "distribution": {
+          "calls": 3,
+          "input_tokens": 4073,
+          "output_tokens": 1704,
+          "total_tokens": 5777,
+          "calls_with_usage": 3
+        }
+      }
+    },
+    "optimized_verified_run": {
+      "run_id": "dcc08cf7-d435-486d-98bb-11a527eea1d2",
+      "provider": "deepseek",
+      "requested_model": "deepseek-v4-pro",
+      "status": "succeeded",
+      "duration_seconds": 60,
+      "shot_count": 6,
+      "elapsed_seconds": 47.74,
+      "content_reviews": 1,
+      "retrieved_sources": 1,
+      "cited_urls": [
+        "https://aws.amazon.com/cn/blogs/china/ai-dlc-2-0-implementation-practice"
+      ],
+      "same_cited_urls_as_baseline": false,
+      "source_context_characters": 3126,
+      "source_raw_characters": 33392,
+      "review_scores": {
+        "relevance": 5,
+        "structure": 5,
+        "logic": 5,
+        "pacing": 4,
+        "audience": 5,
+        "facts_safety": 5
+      },
+      "platforms": [
+        "抖音",
+        "小红书",
+        "Bilibili"
+      ],
+      "platform_published": false,
+      "usage": {
+        "calls": 6,
+        "input_tokens": 13587,
+        "output_tokens": 3716,
+        "total_tokens": 17303,
+        "calls_with_usage": 6
+      },
+      "decrease_vs_baseline_percent": {
+        "input_tokens": 93.63,
+        "output_tokens": 6.07,
+        "total_tokens": 92.04
+      },
+      "agent_usage": {
+        "topic": {
+          "calls": 1,
+          "input_tokens": 2658,
+          "output_tokens": 480,
+          "total_tokens": 3138,
+          "calls_with_usage": 1
+        },
+        "script": {
+          "calls": 1,
+          "input_tokens": 3374,
+          "output_tokens": 825,
+          "total_tokens": 4199,
+          "calls_with_usage": 1
+        },
+        "review": {
+          "calls": 1,
+          "input_tokens": 3734,
+          "output_tokens": 871,
+          "total_tokens": 4605,
+          "calls_with_usage": 1
+        },
+        "distribution": {
+          "calls": 3,
+          "input_tokens": 3821,
+          "output_tokens": 1540,
+          "total_tokens": 5361,
+          "calls_with_usage": 3
+        }
+      }
+    },
+    "streamlit_real_run": {
+      "run_id": "0f35ff07-e2b7-47c7-8aed-e1c82e195d2f",
+      "provider": "deepseek",
+      "requested_model": "deepseek-v4-pro",
+      "status": "succeeded",
+      "duration_seconds": 60,
+      "shot_count": 6,
+      "elapsed_seconds": 81.81,
+      "content_reviews": 1,
+      "retrieved_sources": 3,
+      "cited_urls": [
+        "https://aws.amazon.com/cn/blogs/china/recommendation-eyebuydirect-ai-intelligent-practice"
+      ],
+      "same_cited_urls_as_baseline": true,
+      "source_context_characters": 9473,
+      "source_raw_characters": 64550,
+      "review_scores": {
+        "relevance": 5,
+        "structure": 5,
+        "logic": 5,
+        "pacing": 5,
+        "audience": 5,
+        "facts_safety": 5
+      },
+      "platforms": [
+        "抖音",
+        "小红书",
+        "Bilibili"
+      ],
+      "platform_published": false,
+      "usage": {
+        "calls": 8,
+        "input_tokens": 24631,
+        "output_tokens": 5374,
+        "total_tokens": 30005,
+        "calls_with_usage": 8
+      },
+      "decrease_vs_baseline_percent": {
+        "input_tokens": 88.46,
+        "output_tokens": -35.84,
+        "total_tokens": 86.19
+      },
+      "agent_usage": {
+        "topic": {
+          "calls": 1,
+          "input_tokens": 6386,
+          "output_tokens": 520,
+          "total_tokens": 6906,
+          "calls_with_usage": 1
+        },
+        "script": {
+          "calls": 2,
+          "input_tokens": 6684,
+          "output_tokens": 1686,
+          "total_tokens": 8370,
+          "calls_with_usage": 2
+        },
+        "review": {
+          "calls": 2,
+          "input_tokens": 7428,
+          "output_tokens": 1598,
+          "total_tokens": 9026,
+          "calls_with_usage": 2
+        },
+        "distribution": {
+          "calls": 3,
+          "input_tokens": 4133,
+          "output_tokens": 1570,
+          "total_tokens": 5703,
+          "calls_with_usage": 3
+        }
+      }
+    }
+  }
+}
