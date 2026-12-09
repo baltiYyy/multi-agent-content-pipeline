@@ -20,6 +20,13 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument("--llm-mode", choices=["mock", "real"])
         command.add_argument("--search-mode", choices=["mock", "tavily"])
         command.add_argument("--llm-provider", choices=["openai", "deepseek"])
+        command.add_argument(
+            "--max-run-tokens", type=int, help="单次 Run 的 Token 上限（默认 45000，可由环境配置）"
+        )
+        command.add_argument("--max-run-seconds", type=float)
+        command.add_argument("--max-search-calls", type=int)
+        command.add_argument("--search-top-n", type=int)
+        command.add_argument("--max-review-attempts", type=int)
         command.add_argument("--output", type=Path, default=Path("runs") / f"{name}.json")
         if name == "run":
             command.add_argument("--category", required=True)
@@ -43,7 +50,16 @@ def parser() -> argparse.ArgumentParser:
 async def execute(args) -> int:
     overrides = {
         key: getattr(args, key)
-        for key in ("llm_mode", "search_mode", "llm_provider")
+        for key in (
+            "llm_mode",
+            "search_mode",
+            "llm_provider",
+            "max_run_tokens",
+            "max_run_seconds",
+            "max_search_calls",
+            "search_top_n",
+            "max_review_attempts",
+        )
         if getattr(args, key) is not None
     }
     if getattr(args, "on_review_limit", None):
@@ -85,6 +101,18 @@ async def execute(args) -> int:
         f"状态：{state['status']}；审核次数：{state['review_attempts']}；"
         f"结果：{args.output.resolve()}"
     )
+    budget = state["execution"]["budget"]
+    if reason := budget["termination"]:
+        actual = budget["reported_tokens"]
+        actual_label = "未记录" if actual is None else f"{actual:,}"
+        print(
+            f"资源限制：{reason}，触发节点 {budget['termination_node']}。"
+            f"实际消耗 {actual_label}，在途预留 {budget['reserved_tokens']:,}，"
+            f"未报告保留 {budget['unreported_reserved_tokens']:,}，"
+            f"可用 {budget['remaining_tokens']:,} Token。阶段性结果已保存。"
+        )
+        if block := budget["token_block"]:
+            print(f"被拦截请求至少需要预留 {block['required_tokens']:,} Token。")
     if state["status"] == "awaiting_human":
         print(
             "内存检查点将在进程退出时释放；需继续审核时请使用 --interactive 或 Python 同实例 API。"

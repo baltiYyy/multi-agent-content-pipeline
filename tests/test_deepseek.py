@@ -4,6 +4,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
+from content_pipeline.budget import RunBudget, run_budget
 from content_pipeline.config import Settings
 from content_pipeline.models import TopicDraft
 from content_pipeline.runtime import LiveModel, ModelGateway, PipelineFailure, model_calls
@@ -36,6 +37,7 @@ async def test_deepseek_env_drives_real_structured_http_request(tmp_path):
         assert body["model"] == "deepseek-flash"
         assert body["tools"][0]["function"]["name"] == "TopicDraft"
         assert body["thinking"] == {"type": "disabled"}
+        assert body["max_tokens"] == 1800
         arguments = output if len(requests) > 1 else {"title": output["title"]}
         return httpx.Response(
             200,
@@ -72,16 +74,20 @@ async def test_deepseek_env_drives_real_structured_http_request(tmp_path):
         backend = LiveModel(settings, http_async_client=client)
         entries = []
         token = model_calls.set(entries)
+        budget = RunBudget(settings)
+        budget_token = run_budget.set(budget)
         try:
             result, attempts = await ModelGateway(backend, settings).generate(
                 "topic", TopicDraft, {"category": "科技"}
             )
         finally:
+            run_budget.reset(budget_token)
             model_calls.reset(token)
     assert result.title == output["title"]
     assert attempts == len(requests) == 2
     assert [row["outcome"] for row in entries] == ["schema_error", "ok"]
     assert [row["total_tokens"] for row in entries] == [230, 230]
+    assert budget.report().reported_tokens == 460
     assert [row["model"] for row in entries] == ["deepseek-flash", "deepseek-flash"]
     assert backend.mode == "real"
 

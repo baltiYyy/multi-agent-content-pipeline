@@ -1,0 +1,388 @@
+{
+  "run_id": "c3420e6b-31c9-40da-b5b7-b269478987e2",
+  "record": "mentor_real_news_verified.json",
+  "status": "succeeded",
+  "model": "deepseek-v4-pro",
+  "search_service": "tavily",
+  "budget": {
+    "max_tokens": 45000,
+    "max_seconds": 180.0,
+    "max_search_calls": 8,
+    "max_review_attempts": 3,
+    "reported_tokens": 26910,
+    "unreported_calls": 0,
+    "unreported_reserved_tokens": 0,
+    "search_calls": 6,
+    "elapsed_seconds": 103.125,
+    "termination": null
+  },
+  "search_intents": [
+    {
+      "kind": "announcement",
+      "query": "AI 消费科技 产品发布 公告 官方",
+      "reason": "获取一手官方发布或公告，作为新闻事实的可靠来源"
+    },
+    {
+      "kind": "technical_docs",
+      "query": "大模型 生成式AI 技术说明 能力 更新",
+      "reason": "从技术说明角度补充产品运作原理或能力变化"
+    },
+    {
+      "kind": "implementation",
+      "query": "智能设备 AI应用 实际使用 案例 演示",
+      "reason": "寻找可演示的实际应用案例，突出普通人能理解的变化"
+    },
+    {
+      "kind": "coverage",
+      "query": "科技媒体 AI 消费电子 解读 报道",
+      "reason": "收集媒体解读，补充背景与影响分析"
+    },
+    {
+      "kind": "limitations",
+      "query": "AI 产品 限制 缺陷 争议 隐私 边界",
+      "reason": "从限制条件角度平衡报道，区分事实与建议"
+    }
+  ],
+  "search_results": [
+    {
+      "kind": "announcement",
+      "status": "completed",
+      "attempts": 1,
+      "returned": 4,
+      "error": null
+    },
+    {
+      "kind": "technical_docs",
+      "status": "completed",
+      "attempts": 1,
+      "returned": 5,
+      "error": null
+    },
+    {
+      "kind": "implementation",
+      "status": "completed",
+      "attempts": 1,
+      "returned": 3,
+      "error": null
+    },
+    {
+      "kind": "coverage",
+      "status": "completed",
+      "attempts": 2,
+      "returned": 2,
+      "error": null
+    },
+    {
+      "kind": "limitations",
+      "status": "completed",
+      "attempts": 1,
+      "returned": 5,
+      "error": null
+    }
+  ],
+  "unique_sources": 16,
+  "duplicate_results": 3,
+  "top_n": [
+    {
+      "title": "从“参数筛选”到“场景推荐”：EyeBuyDirect 与亚马逊云科技共创 AI 智能导购实践 | 亚马逊AWS官方博客",
+      "url": "https://aws.amazon.com/cn/blogs/china/recommendation-eyebuydirect-ai-intelligent-practice",
+      "published_at": "Mon, 07 Dec 2026 02:46:35 GMT",
+      "source_type": "official_announcement",
+      "intent_kinds": [
+        "announcement",
+        "implementation",
+        "coverage"
+      ],
+      "score": 0.7744,
+      "relevance": 0.6343,
+      "freshness": 0.9483,
+      "evidence_quality": 1.0,
+      "provider_score": 0.43500128,
+      "reason": "进入 Top-N，可作为近一周新闻主引用。",
+      "selected_source_id": "tavily-1"
+    },
+    {
+      "title": "从“只念对 12.6%”到可回归验证：运用 AI-DLC 方法论，用 Kiro 构建 Web 无障碍工程闭环 | 亚马逊AWS官方博客",
+      "url": "https://aws.amazon.com/cn/blogs/china/validation-ai-dlc-kiro-build-web-engineering",
+      "published_at": "Thu, 03 Dec 2026 02:09:06 GMT",
+      "source_type": "official_announcement",
+      "intent_kinds": [
+        "announcement",
+        "implementation"
+      ],
+      "score": 0.6942,
+      "relevance": 0.5274,
+      "freshness": 0.8141,
+      "evidence_quality": 1.0,
+      "provider_score": 0.3901738208399196,
+      "reason": "进入 Top-N，可作为近一周新闻主引用。",
+      "selected_source_id": "tavily-2"
+    },
+    {
+      "title": "语义分割是什么？像素级图像理解 - Amazon SageMaker AI - AWS",
+      "url": "https://aws.amazon.com/cn/what-is/semantic-segmentation",
+      "published_at": "Sun, 06 Dec 2026 16:00:00 GMT",
+      "source_type": "official_announcement",
+      "intent_kinds": [
+        "implementation"
+      ],
+      "score": 0.6088,
+      "relevance": 0.3614,
+      "freshness": 0.9333,
+      "evidence_quality": 1.0,
+      "provider_score": 0.33567742,
+      "reason": "进入 Top-N，可作为近一周新闻主引用。",
+      "selected_source_id": "tavily-3"
+    }
+  ],
+  "cited_ids": [
+    "tavily-1"
+  ],
+  "shot_durations": [
+    3,
+    9,
+    12,
+    12,
+    15,
+    9
+  ],
+  "reviews": [
+    {
+      "status": "PASS",
+      "dimensions": {
+        "relevance": 5,
+        "structure": 5,
+        "logic": 5,
+        "pacing": 5,
+        "audience": 5,
+        "facts_safety": 5
+      }
+    }
+  ],
+  "platforms": [
+    "抖音",
+    "小红书",
+    "Bilibili"
+  ],
+  "model_calls": [
+    {
+      "agent": "topic",
+      "task": "search_plan",
+      "attempt": 1,
+      "platform": null,
+      "mode": "real",
+      "model": "deepseek-v4-pro",
+      "input_tokens": 730,
+      "output_tokens": 238,
+      "total_tokens": 968,
+      "outcome": "ok",
+      "input_token_estimate": 1622,
+      "output_token_limit": 900,
+      "call": 1,
+      "elapsed_seconds": 8.307
+    },
+    {
+      "agent": "topic",
+      "task": "topic",
+      "attempt": 1,
+      "platform": null,
+      "mode": "real",
+      "model": "deepseek-v4-pro",
+      "input_tokens": 6311,
+      "output_tokens": 545,
+      "total_tokens": 6856,
+      "outcome": "ok",
+      "input_token_estimate": 13926,
+      "output_token_limit": 1800,
+      "call": 2,
+      "elapsed_seconds": 12.308
+    },
+    {
+      "agent": "script",
+      "task": "script",
+      "attempt": 1,
+      "platform": null,
+      "mode": "real",
+      "model": "deepseek-v4-pro",
+      "input_tokens": 3384,
+      "output_tokens": 844,
+      "total_tokens": 4228,
+      "outcome": "ok",
+      "input_token_estimate": 7313,
+      "output_token_limit": 3140,
+      "call": 3,
+      "elapsed_seconds": 12.837
+    },
+    {
+      "agent": "review",
+      "task": "review",
+      "attempt": 1,
+      "platform": null,
+      "mode": "real",
+      "model": "deepseek-v4-pro",
+      "input_tokens": 3814,
+      "output_tokens": 1018,
+      "total_tokens": 4832,
+      "outcome": "schema_error",
+      "input_token_estimate": 8063,
+      "output_token_limit": 2100,
+      "call": 4,
+      "elapsed_seconds": 17.453
+    },
+    {
+      "agent": "review",
+      "task": "review",
+      "attempt": 2,
+      "platform": null,
+      "mode": "real",
+      "model": "deepseek-v4-pro",
+      "input_tokens": 3843,
+      "output_tokens": 845,
+      "total_tokens": 4688,
+      "outcome": "ok",
+      "input_token_estimate": 8125,
+      "output_token_limit": 2100,
+      "call": 5,
+      "elapsed_seconds": 14.359
+    },
+    {
+      "agent": "distribution",
+      "task": "distribution",
+      "attempt": 1,
+      "platform": "Bilibili",
+      "mode": "real",
+      "model": "deepseek-v4-pro",
+      "input_tokens": 1287,
+      "output_tokens": 602,
+      "total_tokens": 1889,
+      "outcome": "ok",
+      "input_token_estimate": 2575,
+      "output_token_limit": 1600,
+      "call": 6,
+      "elapsed_seconds": 10.066
+    },
+    {
+      "agent": "distribution",
+      "task": "distribution",
+      "attempt": 1,
+      "platform": "抖音",
+      "mode": "real",
+      "model": "deepseek-v4-pro",
+      "input_tokens": 1285,
+      "output_tokens": 359,
+      "total_tokens": 1644,
+      "outcome": "ok",
+      "input_token_estimate": 2574,
+      "output_token_limit": 1600,
+      "call": 7,
+      "elapsed_seconds": 8.47
+    },
+    {
+      "agent": "distribution",
+      "task": "distribution",
+      "attempt": 1,
+      "platform": "小红书",
+      "mode": "real",
+      "model": "deepseek-v4-pro",
+      "input_tokens": 1285,
+      "output_tokens": 520,
+      "total_tokens": 1805,
+      "outcome": "ok",
+      "input_token_estimate": 2576,
+      "output_token_limit": 1600,
+      "call": 8,
+      "elapsed_seconds": 11.577
+    }
+  ],
+  "resources": {
+    "calls": 8,
+    "input_tokens": 21939,
+    "output_tokens": 4971,
+    "total_tokens": 26910,
+    "calls_with_usage": 8
+  },
+  "baseline_sha256": "cd5854c6bd2dd236dfcc19e1ccb6d1a76f76dad932c26b34f044ad7782e86798",
+  "same_source_optimized_sha256": "570202d61f44e4ab1b2a3ab256a3b83d22bcd38e6d2092bcefaec5bfeabe520a",
+  "previous_usage": {
+    "calls": 6,
+    "input_tokens": 17744,
+    "output_tokens": 3871,
+    "total_tokens": 21615,
+    "calls_with_usage": 6
+  },
+  "baseline_usage": {
+    "calls": 6,
+    "input_tokens": 213380,
+    "output_tokens": 3956,
+    "total_tokens": 217336,
+    "calls_with_usage": 6
+  },
+  "mechanical_validation": {
+    "pipeline_succeeded": true,
+    "deepseek_real_model": true,
+    "tavily_real_sources": true,
+    "all_business_outputs_real": true,
+    "sixty_seconds": true,
+    "script_rules_passed": true,
+    "review_passed": true,
+    "three_platforms_present": true,
+    "platform_titles_differ": true,
+    "platform_formats_differ": true,
+    "plan_only": true,
+    "no_human_override": true
+  },
+  "previous_multi_intent_run": {
+    "run_id": "397354a3-a858-44d7-8196-c5f22fe91f65",
+    "record": "mentor_real_run_final.json",
+    "resources": {
+      "calls": 7,
+      "input_tokens": 18336,
+      "output_tokens": 3894,
+      "total_tokens": 22230,
+      "calls_with_usage": 7
+    }
+  },
+  "news_anchor_source_ids": [
+    "tavily-1",
+    "tavily-2",
+    "tavily-3"
+  ],
+  "streamlit_real": {
+    "default_brief": {
+      "status": "failed",
+      "model": "deepseek-flash",
+      "budget": {
+        "max_tokens": 45000,
+        "max_seconds": 180.0,
+        "max_search_calls": 8,
+        "max_review_attempts": 3,
+        "reported_tokens": 28938,
+        "unreported_calls": 0,
+        "unreported_reserved_tokens": 0,
+        "search_calls": 5,
+        "elapsed_seconds": 41.852,
+        "termination": "budget_tokens"
+      },
+      "review_attempts": 1,
+      "candidate_revision": 1
+    },
+    "focused_brief": {
+      "status": "awaiting_human",
+      "model": "deepseek-flash",
+      "budget": {
+        "max_tokens": 45000,
+        "max_seconds": 180.0,
+        "max_search_calls": 8,
+        "max_review_attempts": 3,
+        "reported_tokens": 39324,
+        "unreported_calls": 0,
+        "unreported_reserved_tokens": 0,
+        "search_calls": 5,
+        "elapsed_seconds": 57.148,
+        "termination": null
+      },
+      "review_attempts": 3,
+      "candidate_revision": 1
+    }
+  }
+}

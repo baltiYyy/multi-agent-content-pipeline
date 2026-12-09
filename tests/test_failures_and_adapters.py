@@ -28,7 +28,9 @@ async def test_search_transport_failure_is_bounded(settings):
         ContentRequest(category="汽车"),
     )
     assert result["status"] == "failed"
-    assert provider.calls == result["errors"][0].attempts == 2
+    queries = result["search_trace"].queries
+    assert len(queries) == 3 and all(query.attempts == 2 for query in queries)
+    assert provider.calls == result["execution"]["budget"]["search_calls"] == 6
     assert result["errors"][0].kind == "tool"
     assert "private body" not in result["errors"][0].message
     assert result["topic"] is None
@@ -141,7 +143,9 @@ async def test_real_search_http_error_policy(settings, status_code, expected_att
         ContentRequest(category="科技"),
     )
     assert state["status"] == "failed"
-    assert len(calls) == state["errors"][0].attempts == expected_attempts
+    queries = state["search_trace"].queries
+    assert all(query.attempts == expected_attempts for query in queries)
+    assert len(calls) == expected_attempts * len(queries)
     assert state["topic"] is None
 
 

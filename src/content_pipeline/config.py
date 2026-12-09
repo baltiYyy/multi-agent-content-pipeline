@@ -19,6 +19,10 @@ class Settings(BaseSettings):
     structured_output_method: Literal["auto", "json_schema", "function_calling"] = "auto"
     tavily_api_key: SecretStr | None = None
     tavily_include_domains: list[str] = Field(default_factory=list)
+    search_top_n: int = Field(default=3, ge=1, le=5)
+    max_run_tokens: int = Field(default=45_000, ge=1)
+    max_run_seconds: float = Field(default=180, gt=0, le=3600)
+    max_search_calls: int = Field(default=8, ge=1, le=50)
     max_model_attempts: int = Field(default=3, ge=1, le=5)
     max_tool_attempts: int = Field(default=2, ge=1, le=5)
     retry_delay_seconds: float = Field(default=0.25, ge=0, le=10)

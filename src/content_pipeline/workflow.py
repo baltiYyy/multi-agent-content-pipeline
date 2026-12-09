@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import AsyncExitStack
-from time import perf_counter
 from uuid import uuid4
 
 from langgraph.checkpoint.memory import InMemorySaver
@@ -13,9 +11,9 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import ValidationError
 
-from .agents import DistributionAgent, ReviewAgent, ScriptAgent, TopicAgent, check_script_rules
+from .agents import best_rejected_candidate, check_script_rules
+from .budget import BudgetExceeded, RunBudget, run_budget
 from .config import Settings
-from .mock import MockModel
 from .models import (
     ContentRequest,
     DistributionResult,
@@ -24,14 +22,19 @@ from .models import (
     HumanRecord,
     PipelineState,
     PlatformPlan,
+    RejectedCandidate,
     ReviewResult,
+    RevisionTask,
     ScriptResult,
+    SearchBundle,
+    SearchPlan,
+    SearchTrace,
     TopicResult,
     TraceEvent,
     utc_now,
 )
-from .runtime import LiveModel, ModelGateway, PipelineFailure, model_calls
-from .search import MockSearch, SearchService, TavilySearch
+from .runtime import PipelineFailure, model_calls
+from .services import PipelineServices, build_services
 
 PLATFORM_NODES = {"douyin": "抖音", "xiaohongshu": "小红书", "bilibili": "Bilibili"}
 Progress = Callable[[str, str], None]
@@ -39,15 +42,21 @@ Progress = Callable[[str, str], None]
 
 def report_progress(event: dict, notify: Progress) -> None:
     node = PLATFORM_NODES.get(event["name"], event["name"])
+    topic_preparation = node in {"plan_search", "retrieve"}
+    if topic_preparation:
+        node = "topic"
     if "input" in event:
         notify(node, "running")
         return
     result = event.get("result") or {}
-    if event.get("error") or result.get("errors"):
+    if result.get("errors"):
+        kind = result["errors"][0].kind
+        notify(node, kind if kind.startswith("budget_") else "failed")
+    elif event.get("error"):
         notify(node, "failed")
     elif event.get("interrupts"):
         notify(node, "awaiting_human")
-    elif events := result.get("events"):
+    elif not topic_preparation and (events := result.get("events")):
         notify(node, events[-1].action)
 
 
@@ -57,6 +66,9 @@ def initial_state(request: ContentRequest, run_id: str | None = None) -> Pipelin
         "run_id": run_id or str(uuid4()),
         "started_at": utc_now(),
         "request": request,
+        "search_plan": None,
+        "search_bundle": None,
+        "search_trace": None,
         "status": "running",
         "topic": None,
         "script": None,
@@ -65,7 +77,8 @@ def initial_state(request: ContentRequest, run_id: str | None = None) -> Pipelin
         "review_attempts": 0,
         "review_in_cycle": 0,
         "human_revisions": 0,
-        "human_feedback": "",
+        "revision_tasks": [],
+        "best_candidate": None,
         "human_decisions": [],
         "approval": "automated",
         "distribution": None,
@@ -90,33 +103,30 @@ class ContentPipeline:
         self,
         settings: Settings | None = None,
         *,
+        services: PipelineServices | None = None,
         backend=None,
         search_provider=None,
         mock_scenario: str = "pass",
     ):
         self.settings = settings or Settings()
-        settings = self.settings
-        if backend is None:
-            backend = (
-                MockModel(mock_scenario) if settings.llm_mode == "mock" else LiveModel(settings)
-            )
-        if search_provider is None:
-            search_provider = (
-                MockSearch() if settings.search_mode == "mock" else TavilySearch(settings)
-            )
-        model = ModelGateway(backend, settings)
-        self.backend = backend
+        if services is not None and (backend is not None or search_provider is not None):
+            raise ValueError("请使用 services，或分别注入模型和搜索适配器")
+        self.services = services or build_services(
+            self.settings, backend=backend, search_provider=search_provider, scenario=mock_scenario
+        )
         self._pending_execution: dict[str, dict] = {}
-        self.topic_agent = TopicAgent(model, SearchService(search_provider, settings))
-        self.script_agent = ScriptAgent(model)
-        self.review_agent = ReviewAgent(model, settings)
-        self.distribution_agent = DistributionAgent(model)
+        self._active_runs: set[str] = set()
         serializer = JsonPlusSerializer(
             allowed_msgpack_modules=[
                 ContentRequest,
                 TopicResult,
+                SearchPlan,
+                SearchBundle,
+                SearchTrace,
                 ScriptResult,
                 ReviewResult,
+                RevisionTask,
+                RejectedCandidate,
                 DistributionResult,
                 PlatformPlan,
                 HumanRecord,
@@ -127,10 +137,10 @@ class ContentPipeline:
         self.graph = self._build().compile(checkpointer=InMemorySaver(serde=serializer))
 
     @staticmethod
-    def _failure(node: str, exc: PipelineFailure | ValidationError) -> dict:
+    def _failure(node: str, exc: PipelineFailure | BudgetExceeded | ValidationError) -> dict:
         error = (
             exc.error
-            if isinstance(exc, PipelineFailure)
+            if isinstance(exc, (PipelineFailure, BudgetExceeded))
             else ErrorInfo(
                 node=node,
                 kind="schema",
@@ -138,25 +148,81 @@ class ContentPipeline:
                 message=f"{node} 输出未通过业务协议校验（来源引用或关联字段无效）。",
             )
         )
+        action = error.kind if error.kind.startswith("budget_") else "failed"
         return {
             "errors": [error],
-            "events": [TraceEvent(node=node, action="failed", attempts=error.attempts)],
+            "events": [TraceEvent(node=node, action=action, attempts=error.attempts)],
             "status": "failed",
         }
 
+    async def _plan_search(self, state):
+        try:
+            plan, attempts = await self.services.topic.plan(state["request"])
+            return {
+                "search_plan": plan,
+                "events": [TraceEvent(node="topic.plan", action="completed", attempts=attempts)],
+            }
+        except (PipelineFailure, BudgetExceeded, ValidationError) as exc:
+            return self._failure("topic", exc)
+
+    async def _retrieve(self, state):
+        try:
+            bundle, trace = await self.services.topic.retrieve(
+                state["request"], state["search_plan"]
+            )
+            result = {"search_bundle": bundle, "search_trace": trace}
+            if error := self.services.topic.search_error(bundle, trace):
+                return {**result, **self._failure("topic", PipelineFailure(error))}
+            return {
+                **result,
+                "events": [
+                    TraceEvent(
+                        node="topic.search",
+                        action="completed",
+                        attempts=sum(query.attempts for query in trace.queries),
+                        detail=f"{bundle.provider}/{bundle.mode}; {len(bundle.sources)} 篇入选",
+                    )
+                ],
+            }
+        except (PipelineFailure, BudgetExceeded, ValidationError) as exc:
+            return self._failure("topic", exc)
+
     async def _topic(self, state):
         try:
-            topic, events = await self.topic_agent.run(state["request"], state["run_id"])
-            return {"topic": topic, "events": events}
-        except (PipelineFailure, ValidationError) as exc:
+            topic, attempts = await self.services.topic.select(
+                state["request"], state["run_id"], state["search_bundle"]
+            )
+            return {
+                "topic": topic,
+                "events": [TraceEvent(node="topic", action="completed", attempts=attempts)],
+            }
+        except (PipelineFailure, BudgetExceeded, ValidationError) as exc:
             return self._failure("topic", exc)
 
     async def _script(self, state):
         try:
-            script, attempts = await self.script_agent.run(state)
+            tasks = state["revision_tasks"]
+            task = tasks[-1] if tasks and tasks[-1].result_revision is None else None
+            previous, feedback, human_feedback = None, None, ""
+            if task is not None:
+                previous = next(s for s in state["scripts"] if s.revision == task.base_revision)
+                feedback = next(r for r in state["reviews"] if r.attempt == task.review_attempt)
+                if task.human_decision_index is not None:
+                    human_feedback = state["human_decisions"][task.human_decision_index].feedback
+            script, attempts = await self.services.script.run(
+                state["request"].brief,
+                state["topic"],
+                len(state["scripts"]) + 1,
+                previous=previous,
+                feedback=feedback,
+                human_feedback=human_feedback,
+            )
+            if task is not None:
+                tasks = [*tasks[:-1], task.model_copy(update={"result_revision": script.revision})]
             return {
                 "script": script,
                 "scripts": state["scripts"] + [script],
+                "revision_tasks": tasks,
                 "events": [
                     TraceEvent(
                         node="script",
@@ -166,16 +232,41 @@ class ContentPipeline:
                     )
                 ],
             }
-        except (PipelineFailure, ValidationError) as exc:
+        except (PipelineFailure, BudgetExceeded, ValidationError) as exc:
             return self._failure("script", exc)
 
     async def _review(self, state):
         try:
-            review, attempts = await self.review_agent.run(state)
+            review, attempts = await self.services.review.run(
+                state["request"].brief,
+                state["topic"],
+                state["script"],
+                state["review_attempts"] + 1,
+            )
+            cycle = state["review_in_cycle"] + 1
+            tasks = state["revision_tasks"]
+            if review.status == "REJECT" and cycle < self.settings.max_review_attempts:
+                tasks = [
+                    *tasks,
+                    RevisionTask(
+                        requested_by="review",
+                        review_attempt=review.attempt,
+                        base_revision=review.script_revision,
+                    ),
+                ]
+            reviews = state["reviews"] + [review]
             return {
-                "reviews": state["reviews"] + [review],
+                "reviews": reviews,
+                "best_candidate": (
+                    best_rejected_candidate(
+                        state["scripts"], reviews, self.settings.review_min_score
+                    )
+                    if review.status == "REJECT"
+                    else None
+                ),
+                "revision_tasks": tasks,
                 "review_attempts": review.attempt,
-                "review_in_cycle": state["review_in_cycle"] + 1,
+                "review_in_cycle": cycle,
                 "events": [
                     TraceEvent(
                         node="review",
@@ -185,10 +276,12 @@ class ContentPipeline:
                     )
                 ],
             }
-        except (PipelineFailure, ValidationError) as exc:
+        except (PipelineFailure, BudgetExceeded, ValidationError) as exc:
             return self._failure("review", exc)
 
     def _prepare_human(self, state):
+        if failure := self._budget_failure(state):
+            return failure
         return {
             "status": "awaiting_human",
             "events": [
@@ -255,12 +348,22 @@ class ContentPipeline:
         return {
             **common,
             "status": "running",
-            "human_feedback": decision.feedback,
+            "revision_tasks": [
+                *state["revision_tasks"],
+                RevisionTask(
+                    requested_by="human",
+                    review_attempt=state["reviews"][-1].attempt,
+                    base_revision=state["script"].revision,
+                    human_decision_index=len(state["human_decisions"]),
+                ),
+            ],
             "human_revisions": state["human_revisions"] + 1,
             "review_in_cycle": 0,
         }
 
     def _limit_failed(self, state):
+        if failure := self._budget_failure(state):
+            return failure
         return {
             "status": "failed",
             "errors": [
@@ -277,7 +380,9 @@ class ContentPipeline:
         if platform not in state["request"].platforms:
             return {}
         try:
-            plan, attempts = await self.distribution_agent.run(state, platform)
+            plan, attempts = await self.services.distribution.run(
+                state["topic"], state["script"], platform
+            )
             return {
                 "platform_plans": [plan],
                 "events": [
@@ -288,7 +393,7 @@ class ContentPipeline:
                     )
                 ],
             }
-        except (PipelineFailure, ValidationError) as exc:
+        except (PipelineFailure, BudgetExceeded, ValidationError) as exc:
             # Parallel workers only write reducer fields; the join owns final status.
             failure = self._failure(f"distribution.{platform}", exc)
             failure["errors"] = [
@@ -297,20 +402,29 @@ class ContentPipeline:
             ]
             return {"errors": failure["errors"], "events": failure["events"]}
 
+    def _budget_failure(self, state):
+        budget = run_budget.get()
+        if budget is not None and not state["errors"]:
+            try:
+                budget.remaining_time("run")
+            except BudgetExceeded as exc:
+                return self._failure("run", exc)
+        return None
+
     def _finish(self, state):
         if state["errors"]:
             return {"status": "failed", "events": [TraceEvent(node="finish", action="failed")]}
         if state["status"] == "cancelled":
             return {"events": [TraceEvent(node="finish", action="cancelled")]}
-        plans = {p.platform: p for p in state["platform_plans"]}
-        if set(plans) != set(state["request"].platforms):
-            raise RuntimeError("平台分发汇合不完整，这是工作流配置错误")
+        if failure := self._budget_failure(state):
+            return failure
         return {
             "status": "succeeded",
-            "distribution": DistributionResult(
-                run_id=state["run_id"],
-                approval=state["approval"],
-                plans=[plans[p] for p in state["request"].platforms],
+            "distribution": self.services.distribution.assemble(
+                state["run_id"],
+                state["request"].platforms,
+                state["platform_plans"],
+                state["approval"],
             ),
             "events": [TraceEvent(node="finish", action="succeeded")],
         }
@@ -318,6 +432,8 @@ class ContentPipeline:
     def _build(self):
         graph = StateGraph(PipelineState)
         for name, handler in {
+            "plan_search": self._plan_search,
+            "retrieve": self._retrieve,
             "topic": self._topic,
             "script": self._script,
             "review": self._review,
@@ -328,7 +444,13 @@ class ContentPipeline:
             "distribute": lambda state: {},
         }.items():
             graph.add_node(name, handler)
-        graph.add_edge(START, "topic")
+        graph.add_edge(START, "plan_search")
+        graph.add_conditional_edges(
+            "plan_search", lambda s: "finish" if s["errors"] else "retrieve", ["finish", "retrieve"]
+        )
+        graph.add_conditional_edges(
+            "retrieve", lambda s: "finish" if s["errors"] else "topic", ["finish", "topic"]
+        )
         graph.add_conditional_edges(
             "topic", lambda s: "finish" if s["errors"] else "script", ["finish", "script"]
         )
@@ -341,7 +463,9 @@ class ContentPipeline:
             ["finish", "distribute", "script", "prepare_human", "limit_failed"],
         )
         graph.add_edge("limit_failed", "finish")
-        graph.add_edge("prepare_human", "human")
+        graph.add_conditional_edges(
+            "prepare_human", lambda s: "finish" if s["errors"] else "human", ["finish", "human"]
+        )
 
         def human_route(state):
             if state["status"] in {"failed", "cancelled"}:
@@ -372,14 +496,17 @@ class ContentPipeline:
         }
 
     async def _execute(self, value, config, *, previous: dict | None, notify: Progress | None):
+        run_id = config["configurable"]["thread_id"]
+        if run_id in self._active_runs:
+            raise ValueError("该 run_id 正在执行")
+        self._active_runs.add(run_id)
         started = utc_now()
-        start = perf_counter()
         calls = list(previous["calls"]) if previous else []
         token = model_calls.set(calls)
+        budget = RunBudget(self.settings, previous["budget"] if previous else None)
+        budget_token = run_budget.set(budget)
         try:
-            async with AsyncExitStack() as stack:
-                if isinstance(self.backend, LiveModel):
-                    await stack.enter_async_context(self.backend.session())
+            async with self.services.session():
                 if notify is None:
                     state = await self.graph.ainvoke(value, config)
                 else:
@@ -397,20 +524,17 @@ class ContentPipeline:
                     if interrupts:
                         state["__interrupt__"] = interrupts
         finally:
+            run_budget.reset(budget_token)
             model_calls.reset(token)
+            self._active_runs.remove(run_id)
         settings = self.settings
-        live = isinstance(self.backend, LiveModel)
         finished = utc_now()
+        budget_report = budget.report().model_dump(mode="json")
         execution = {
             "started_at": previous["started_at"] if previous else started.isoformat(),
             "finished_at": finished.isoformat(),
-            "elapsed_seconds": round(
-                perf_counter() - start + (previous["elapsed_seconds"] if previous else 0), 3
-            ),
-            "llm_mode": self.backend.mode,
-            "provider": settings.llm_provider if live else self.backend.mode,
-            "requested_model": self.backend.name if live else None,
-            "structured_output_method": self.backend.method if live else None,
+            "elapsed_seconds": budget_report["elapsed_seconds"],
+            **self.services.model_info,
             "search_mode": settings.search_mode,
             "search_provider": (
                 state["topic"].search.provider
@@ -418,8 +542,8 @@ class ContentPipeline:
                 else ("tavily" if settings.search_mode == "tavily" else "synthetic_fixture")
             ),
             "calls": calls,
+            "budget": budget_report,
         }
-        run_id = config["configurable"]["thread_id"]
         if state.get("status") == "awaiting_human":
             self._pending_execution[run_id] = execution
         else:

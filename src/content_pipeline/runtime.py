@@ -20,15 +20,36 @@ from langchain_openai import ChatOpenAI
 from openai import APIConnectionError, APIStatusError, APITimeoutError, RateLimitError
 from pydantic import BaseModel, ValidationError
 
+from .budget import BudgetExceeded, run_budget, within_budget
 from .config import Settings
 from .models import ErrorInfo
 from .prompts import PROMPTS
 
 T = TypeVar("T", bound=BaseModel)
 model_calls: ContextVar[list[dict] | None] = ContextVar("model_calls", default=None)
+output_limit: ContextVar[int | None] = ContextVar("output_limit", default=None)
+_COMPLETION_LIMITS = {"search_plan": 900, "topic": 1800, "review": 2100, "distribution": 1600}
 
 
-def json_data(value: Any) -> str:
+def estimate_input(role, schema, payload):
+    messages = PROMPTS[role].format_messages(context=json_data(payload, compact=True))
+    blocks = [str(message.content) for message in messages]
+    blocks.append(json_data(schema.model_json_schema(), compact=True))
+    # Reserve 1.5 tokens per non-ASCII character and one per pair of ASCII bytes,
+    # plus framing overhead. Provider usage is authoritative after the response.
+    characters = "".join(blocks)
+    ascii_count = sum(character.isascii() for character in characters)
+    non_ascii_count = len(characters) - ascii_count
+    return (3 * non_ascii_count + ascii_count + 1) // 2 + 512
+
+
+def completion_limit(role, payload):
+    if role == "script":
+        return min(12_000, 1100 + 34 * payload["topic"]["recommended_duration_seconds"])
+    return _COMPLETION_LIMITS[role]
+
+
+def json_data(value: Any, *, compact: bool = False) -> str:
     def encode(item: Any) -> Any:
         if isinstance(item, BaseModel):
             return item.model_dump(mode="json")
@@ -36,7 +57,9 @@ def json_data(value: Any) -> str:
             return item.isoformat()
         raise TypeError(f"Cannot encode {type(item).__name__}")
 
-    return json.dumps(value, ensure_ascii=False, default=encode)
+    return json.dumps(
+        value, ensure_ascii=False, default=encode, separators=(",", ":") if compact else None
+    )
 
 
 class PipelineFailure(Exception):
@@ -49,6 +72,13 @@ class ModelBackend(Protocol):
     mode: str
 
     async def ainvoke(self, role: str, schema: type[T], payload: dict) -> Any: ...
+
+
+class StructuredModel(Protocol):
+    @property
+    def mode(self) -> str: ...
+
+    async def generate(self, role: str, schema: type[T], payload: dict) -> tuple[T, int]: ...
 
 
 @dataclass
@@ -122,10 +152,9 @@ class LiveModel:
             return await self._structured(chat, role, schema, payload)
 
     async def _structured(self, chat, role: str, schema: type[T], payload: dict) -> ModelReply:
-        chain = PROMPTS[role] | chat.with_structured_output(
-            schema, method=self.method, include_raw=True
-        )
-        reply = await chain.ainvoke({"context": json_data(payload)})
+        options = {"max_tokens": limit} if (limit := output_limit.get()) is not None else {}
+        model = chat.with_structured_output(schema, method=self.method, include_raw=True, **options)
+        reply = await (PROMPTS[role] | model).ainvoke({"context": json_data(payload, compact=True)})
         return ModelReply(**reply)
 
 
@@ -138,37 +167,80 @@ class ModelGateway:
     def mode(self) -> str:
         return self.backend.mode
 
+    async def _attempt(self, role, schema, payload, attempt, calls, entry):
+        budget = run_budget.get()
+        metered = budget is not None and self.mode != "mock"
+        reservation = None
+        dispatched = False
+        limit = None
+        if metered:
+            estimate = estimate_input(role, schema, payload)
+            reservation = await budget.reserve_model(
+                role, attempt, estimate, completion_limit(role, payload)
+            )
+            limit = reservation.output_limit
+            entry.update(
+                input_token_estimate=estimate,
+                output_token_limit=limit,
+                reserved_tokens=reservation.tokens,
+            )
+        start = perf_counter()
+        token = output_limit.set(limit)
+        try:
+            scope = (
+                within_budget(budget, budget.remaining_time(role, attempt - 1), role, attempt)
+                if budget is not None
+                else nullcontext()
+            )
+            async with scope:
+                if calls is not None:
+                    entry["call"] = len(calls) + 1
+                    calls.append(entry)
+                dispatched = True
+                raw = await self.backend.ainvoke(role, schema, payload)
+            if isinstance(raw, ModelReply):
+                usage = raw.raw.usage_metadata or {}
+                total = usage.get("total_tokens")
+                inputs, outputs = usage.get("input_tokens"), usage.get("output_tokens")
+                if total is None and type(inputs) is int and type(outputs) is int:
+                    total = inputs + outputs
+                entry.update(
+                    model=raw.raw.response_metadata.get("model_name"),
+                    input_tokens=inputs,
+                    output_tokens=outputs,
+                    total_tokens=total if type(total) is int and total >= 0 else None,
+                )
+            return raw
+        except BudgetExceeded as exc:
+            entry["outcome"] = exc.error.kind
+            raise
+        finally:
+            output_limit.reset(token)
+            entry["elapsed_seconds"] = round(perf_counter() - start, 3)
+            if reservation is not None:
+                await budget.settle_model(
+                    reservation, entry["total_tokens"], node=role, dispatched=dispatched
+                )
+
     async def generate(self, role: str, schema: type[T], payload: dict) -> tuple[T, int]:
         current = dict(payload)
         calls = model_calls.get()
         for attempt in range(1, self.settings.max_model_attempts + 1):
-            entry = None
-            start = perf_counter()
-            if calls is not None:
-                entry = {
-                    "call": len(calls) + 1,
-                    "agent": role,
-                    "attempt": attempt,
-                    "platform": current.get("platform"),
-                    "mode": self.mode,
-                    "model": None,
-                    "input_tokens": None,
-                    "output_tokens": None,
-                    "total_tokens": None,
-                    "outcome": "interrupted",
-                }
-                calls.append(entry)
+            entry = {
+                "agent": "topic" if role == "search_plan" else role,
+                "task": role,
+                "attempt": attempt,
+                "platform": current.get("platform"),
+                "mode": self.mode,
+                "model": None,
+                "input_tokens": None,
+                "output_tokens": None,
+                "total_tokens": None,
+                "outcome": "interrupted",
+            }
             try:
-                raw = await self.backend.ainvoke(role, schema, current)
+                raw = await self._attempt(role, schema, current, attempt, calls, entry)
                 if isinstance(raw, ModelReply):
-                    if entry is not None:
-                        usage = raw.raw.usage_metadata or {}
-                        entry.update(
-                            model=raw.raw.response_metadata.get("model_name"),
-                            input_tokens=usage.get("input_tokens"),
-                            output_tokens=usage.get("output_tokens"),
-                            total_tokens=usage.get("total_tokens"),
-                        )
                     if raw.parsing_error:
                         raise raw.parsing_error
                     raw = raw.parsed
@@ -176,14 +248,13 @@ class ModelGateway:
                     value = schema.model_validate_json(raw)
                 else:
                     value = schema.model_validate(raw)
-                if entry is not None:
-                    entry["outcome"] = "ok"
+                entry["outcome"] = "ok"
                 return value, attempt
             except (ValidationError, OutputParserException) as exc:
                 error_name = type(exc).__name__
                 kind, retryable = "schema", True
                 current["validation_feedback"] = (
-                    "上一输出未通过 Schema 校验，请重新完整输出，检查必填字段、时长合计和序号。"
+                    "上一输出未通过 Schema 校验，请检查必填字段、唯一性、时长合计和序号。"
                 )
             except (
                 APIConnectionError,
@@ -196,12 +267,8 @@ class ModelGateway:
             except APIStatusError as exc:
                 error_name = f"{type(exc).__name__}, HTTP {exc.status_code}"
                 kind, retryable = "model", exc.status_code >= 500 or exc.status_code == 429
-            finally:
-                if entry is not None:
-                    entry["elapsed_seconds"] = round(perf_counter() - start, 3)
             # Error messages deliberately omit provider bodies, headers and user data.
-            if entry is not None:
-                entry["outcome"] = f"{kind}_error"
+            entry["outcome"] = f"{kind}_error"
             if not retryable or attempt == self.settings.max_model_attempts:
                 raise PipelineFailure(
                     ErrorInfo(
@@ -211,5 +278,12 @@ class ModelGateway:
                         message=f"{role} 调用失败（{error_name}），已结束有限重试。",
                     )
                 ) from None
-            await asyncio.sleep(self.settings.retry_delay_seconds * attempt)
+            delay = self.settings.retry_delay_seconds * attempt
+            if budget := run_budget.get():
+                async with within_budget(
+                    budget, budget.remaining_time(role, attempt), role, attempt
+                ):
+                    await asyncio.sleep(delay)
+            else:
+                await asyncio.sleep(delay)
         raise AssertionError("unreachable")

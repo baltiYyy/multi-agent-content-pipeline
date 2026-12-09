@@ -68,7 +68,7 @@ def _article_passages(value: str, title: str) -> list[str]:
     return passages
 
 
-def _terms(text: str) -> set[str]:
+def evidence_terms(text: str) -> set[str]:
     words = set(re.findall(r"[a-z0-9][a-z0-9-]{2,}", text.casefold()))
     for phrase in re.findall(r"[\u3400-\u9fff]{2,}", text):
         words.update(phrase[i : i + 2] for i in range(len(phrase) - 1))
@@ -83,11 +83,11 @@ def source_excerpt(raw: str, summary: str, *, title: str, query: str) -> str:
         # A short excerpt may be all an article provides. Do not recover from raw markup.
         return " ".join(summary.split())[:PASSAGE_BUDGET]
 
-    subject = _terms(title + " " + query)
-    relevant = _terms(" ".join(snippets))
+    subject = evidence_terms(title + " " + query)
+    relevant = evidence_terms(" ".join(snippets))
     scores = []
     for index, piece in enumerate(candidates):
-        terms = _terms(piece)
+        terms = evidence_terms(piece)
         # Longer paragraphs naturally match more terms. Score per square root of length.
         score = (4 * len(terms & subject) + len(terms & relevant)) / (len(terms) or 1) ** 0.5
         if re.search(

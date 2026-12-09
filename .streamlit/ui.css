@@ -171,6 +171,30 @@
 .topic-details .pipeline-field + .pipeline-field { margin-top: 0.6rem; }
 .script-intro { margin-bottom: 0.7rem; }
 
+.pipeline-duration-bar[aria-label] {
+  display: flex;
+  list-style: none;
+  margin: 0.6rem 0 0.25rem;
+  padding: 0;
+  border-radius: 0.45rem;
+  overflow: hidden;
+}
+
+.pipeline-duration-bar li {
+  min-width: 0;
+  overflow: hidden;
+  margin: 0;
+  color: #fff;
+  background: #126b61;
+  font-size: 0.78rem;
+  line-height: 1.8rem;
+  text-align: center;
+  box-shadow: inset -1px 0 #ffffff9e;
+}
+
+.pipeline-duration-bar li:nth-child(even) { background: #286087; }
+.pipeline-ranked-source p { margin: 0.3rem 0 0; color: #52657a; font-size: 0.85rem; }
+
 .pipeline-field .pipeline-label {
   color: #435b72;
   font-size: 0.79rem;

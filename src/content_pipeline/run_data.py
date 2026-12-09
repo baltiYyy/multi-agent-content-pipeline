@@ -9,13 +9,19 @@ from uuid import uuid4
 from pydantic import TypeAdapter
 
 from .models import (
+    BudgetReport,
     ContentRequest,
     DistributionResult,
     ErrorInfo,
     HumanRecord,
     PlatformPlan,
+    RejectedCandidate,
     ReviewResult,
+    RevisionTask,
     ScriptResult,
+    SearchBundle,
+    SearchPlan,
+    SearchTrace,
     Status,
     TopicResult,
     TraceEvent,
@@ -36,6 +42,8 @@ def public_state(state: Mapping) -> dict:
     # still matter when a platform fails and there is no final DistributionResult.
     if record.get("distribution") is not None:
         record.pop("platform_plans", None)
+    if record.get("topic") is not None:
+        record.pop("search_bundle", None)
     record["interrupts"] = [item.value for item in state.get("__interrupt__", ())]
     return record
 
@@ -113,6 +121,10 @@ def load_run(data: bytes) -> dict:
         ("topic", TopicResult),
         ("script", ScriptResult),
         ("distribution", DistributionResult),
+        ("search_plan", SearchPlan),
+        ("search_bundle", SearchBundle),
+        ("search_trace", SearchTrace),
+        ("best_candidate", RejectedCandidate),
     ):
         if record.get(key) is not None:
             contract.model_validate(record[key])
@@ -123,13 +135,28 @@ def load_run(data: bytes) -> dict:
         ("errors", ErrorInfo),
         ("platform_plans", PlatformPlan),
         ("human_decisions", HumanRecord),
+        ("revision_tasks", RevisionTask),
     ):
         if key in record:
             adapter = TypeAdapter(list[item])
             record[key] = adapter.dump_python(adapter.validate_python(record[key]), mode="json")
+    if candidate := record.get("best_candidate"):
+        if not any(
+            s["revision"] == candidate["script_revision"] for s in record.get("scripts", [])
+        ):
+            raise ValueError("候选稿缺少对应脚本版本")
+        if not any(
+            r["attempt"] == candidate["review_attempt"]
+            and r["script_revision"] == candidate["script_revision"]
+            and r["status"] == "REJECT"
+            for r in record.get("reviews", [])
+        ):
+            raise ValueError("候选稿缺少对应拒绝记录")
     if not isinstance(record.get("execution", {}), dict):
         raise ValueError("执行指标格式无效。")
     execution = record.get("execution", {})
+    if "budget" in execution:
+        BudgetReport.model_validate(execution["budget"])
     for key in ("calls", "model_completions"):
         if key in execution:
             TypeAdapter(list[dict]).validate_python(execution[key])

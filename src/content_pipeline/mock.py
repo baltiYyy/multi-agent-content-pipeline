@@ -12,6 +12,18 @@ class MockModel:
         self.scenario = scenario
 
     def output(self, role: str, payload: dict) -> dict:
+        if role == "search_plan":
+            category = payload["category"]
+            return {
+                "intents": [
+                    {"kind": kind, "query": f"{category} {subject}", "reason": subject}
+                    for kind, subject in (
+                        ("announcement", "近期产品发布 新闻"),
+                        ("technical_docs", "技术用法 官方文档"),
+                        ("implementation", "实际应用 落地案例"),
+                    )
+                ]
+            }
         if role == "topic":
             request = payload["request"]
             category = request["category"]

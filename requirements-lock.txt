@@ -75,5 +75,6 @@ uuid_utils==0.19.0
 uvicorn==0.56.0
 watchdog==7.1.1
 websockets==17.4
+xlsxwriter==3.3.5
 xxhash==4.0.2
 zstandard==0.25.0

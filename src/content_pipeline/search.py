@@ -1,11 +1,13 @@
 """Configurable LangChain search tool. Real failures never become mock results."""
 
 import asyncio
+from contextlib import nullcontext
 
 import httpx
 from langchain_core.tools import StructuredTool
 from pydantic import ValidationError
 
+from .budget import run_budget, within_budget
 from .config import Settings
 from .evidence import source_excerpt
 from .models import ErrorInfo, SearchBundle, SearchInput, Source
@@ -35,19 +37,36 @@ class MockSearch:
         angle, detail = MOCK_ANGLES.get(
             category, (f"{category}的入门清单", "用具体操作演示入门步骤")
         )
+        facets = {"近期产品发布": 2, "技术用法": 3, "实际应用": 4}
+        facet = next((name for name in facets if name in query), None)
+        sources = [
+            Source(
+                source_id="mock-1",
+                title=f"[模拟素材] {angle}",
+                url="https://example.invalid/mock/1",
+                snippet=(
+                    f"[静态模拟素材，非实时热点] {category}：{detail}。不包含真实平台热度数据。"
+                ),
+                is_mock=True,
+                provider_score=0.95,
+            )
+        ]
+        if facet:
+            sources.append(
+                Source(
+                    source_id="mock-facet",
+                    title=f"[模拟素材] {category} · {facet}",
+                    url=f"https://example.invalid/mock/{facets[facet]}",
+                    snippet=f"{category}{facet}的离线演示素材。{detail}。",
+                    is_mock=True,
+                    provider_score=0.65,
+                )
+            )
         return SearchBundle(
             query=query,
             provider="synthetic_fixture",
             mode="mock",
-            sources=[
-                Source(
-                    source_id="mock-1",
-                    title=f"[模拟素材] {angle}",
-                    url="https://example.invalid/mock/1",
-                    snippet=f"[静态模拟素材，非实时热点] {detail}。不包含真实平台热度数据。",
-                    is_mock=True,
-                )
-            ],
+            sources=sources,
         )
 
 
@@ -58,11 +77,15 @@ class TavilySearch:
         self.settings = settings
         self.transport = transport
 
-    async def search(self, category: str, query: str) -> SearchBundle:
+    async def search(self, category: str, query: str, *, kind: str = "") -> SearchBundle:
         async with httpx.AsyncClient(
             timeout=self.settings.timeout_seconds,
             transport=self.transport,
         ) as client:
+            topic = "general" if kind in {"technical_docs", "limitations"} else "news"
+            date_filter = (
+                {"time_range": "week"} if topic == "news" else {"include_published_date": True}
+            )
             response = await client.post(
                 "https://api.tavily.com/search",
                 headers={
@@ -70,9 +93,9 @@ class TavilySearch:
                 },
                 json={
                     "query": query,
-                    "topic": "news",
+                    "topic": topic,
                     "search_depth": "advanced",
-                    "time_range": "week",
+                    **date_filter,
                     "max_results": 5,
                     "include_answer": False,
                     "include_raw_content": "markdown",
@@ -98,6 +121,7 @@ class TavilySearch:
                         snippet=excerpt,
                         raw_characters=len(raw or summary),
                         published_at=item.get("published_date"),
+                        provider_score=item.get("score"),
                         is_mock=False,
                     )
                 )
@@ -114,17 +138,39 @@ class TavilySearch:
 class SearchService:
     def __init__(self, provider: MockSearch | TavilySearch, settings: Settings):
         self.settings = settings
-        self.tool = StructuredTool.from_function(
+        self.tool = self._tool(provider.search)
+        self.intent_tools = {}
+        if isinstance(provider, TavilySearch):
+
+            async def reference_search(category, query):
+                return await provider.search(category, query, kind="technical_docs")
+
+            reference = self._tool(reference_search)
+            self.intent_tools = dict.fromkeys(("technical_docs", "limitations"), reference)
+
+    @staticmethod
+    def _tool(search) -> StructuredTool:
+        return StructuredTool.from_function(
             name="search_content_trends",
             description="检索相关内容线索，返回可引用来源及真实/模拟标记；不提供平台热度统计。",
-            coroutine=provider.search,
+            coroutine=search,
             args_schema=SearchInput,
         )
 
-    async def search(self, category: str, query: str) -> tuple[SearchBundle, int]:
+    async def search(
+        self, category: str, query: str, *, kind: str = ""
+    ) -> tuple[SearchBundle, int]:
+        tool = self.intent_tools.get(kind, self.tool)
         for attempt in range(1, self.settings.max_tool_attempts + 1):
             try:
-                raw = await self.tool.ainvoke({"category": category, "query": query})
+                budget = run_budget.get()
+                scope = (
+                    within_budget(budget, budget.start_search(attempt), "topic.search", attempt)
+                    if budget
+                    else nullcontext()
+                )
+                async with scope:
+                    raw = await tool.ainvoke({"category": category, "query": query})
                 return SearchBundle.model_validate(raw), attempt
             except httpx.HTTPStatusError as exc:
                 failure_detail = f"HTTP {exc.response.status_code}"
@@ -147,5 +193,13 @@ class SearchService:
                         message=f"热点搜索失败（{failure_detail}）；没有使用模拟数据替代真实检索。",
                     )
                 ) from None
-            await asyncio.sleep(self.settings.retry_delay_seconds * attempt)
+            scope = (
+                within_budget(
+                    budget, budget.remaining_time("topic.search", attempt), "topic.search", attempt
+                )
+                if budget
+                else nullcontext()
+            )
+            async with scope:
+                await asyncio.sleep(self.settings.retry_delay_seconds * attempt)
         raise AssertionError("unreachable")

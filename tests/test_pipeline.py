@@ -32,7 +32,13 @@ async def test_full_pipeline_state_and_requested_platforms(settings):
     assert [p.platform for p in state["distribution"].plans] == ["小红书"]
     assert "platform_plans" not in public_state(state)
     assert state["topic"].run_id == state["script"].run_id == state["run_id"]
-    assert [e.node for e in state["events"]][:4] == ["topic.search", "topic", "script", "review"]
+    assert [e.node for e in state["events"]][:5] == [
+        "topic.plan",
+        "topic.search",
+        "topic",
+        "script",
+        "review",
+    ]
     with pytest.raises(ValueError, match="已存在"):
         await pipeline.run(ContentRequest(category="科技"), run_id=state["run_id"])
 
@@ -57,7 +63,7 @@ async def test_reject_then_revise_preserves_feedback(settings):
     assert progress.count(("review", "running")) == 2
     assert progress.index(("review", "REJECT")) < progress.index(("review", "PASS"))
     audit = state["execution"]["calls"]
-    assert len(audit) == len(backend.calls) == 8
+    assert len(audit) == len(backend.calls) == 9
     assert all(call["total_tokens"] is None for call in audit)
     assert {call["platform"] for call in audit if call["agent"] == "distribution"} == {
         "抖音",
@@ -76,7 +82,10 @@ async def test_downstream_context_only_includes_selected_evidence(settings):
                 bundle.sources[0].model_copy(
                     update={
                         "source_id": "unused-evidence",
-                        "snippet": "第二篇无关文章，仅选题可见。",
+                        "url": "https://example.invalid/mock/candidate",
+                        "title": "科技 近期产品发布 技术用法 实际应用",
+                        "snippet": "第二篇科技相关文章，只有选题读取全文。",
+                        "provider_score": 0.98,
                     }
                 )
             )
@@ -87,15 +96,18 @@ async def test_downstream_context_only_includes_selected_evidence(settings):
         ContentRequest(category="科技")
     )
     assert result["status"] == "succeeded"
-    assert "unused-evidence" in json_data(backend.calls[0][1])
-    assert result["topic"].source_ids == ["mock-1"]
-    for role, payload in backend.calls[1:]:
-        assert "unused-evidence" not in json_data(payload)
+    topic_payload = next(payload for role, payload in backend.calls if role == "topic")
+    assert "/mock/candidate" in json_data(topic_payload)
+    chosen = result["topic"].source_ids[0]
+    chosen_source = next(s for s in result["topic"].search.sources if s.source_id == chosen)
+    unused = next(s for s in result["topic"].search.sources if s.source_id != chosen)
+    for role, payload in backend.calls[2:]:
+        assert str(unused.url) not in json_data(payload)
         if role in {"script", "review"}:
-            assert payload["evidence"][0]["excerpt"] == result["topic"].search.sources[0].snippet
+            assert payload["evidence"][0]["excerpt"] == chosen_source.snippet
         else:
             assert "excerpt" not in payload["sources"][0]
-            assert payload["sources"][0]["source_id"] == "mock-1"
+            assert payload["sources"][0]["source_id"] == chosen
 
 
 async def test_optional_advice_does_not_force_unnecessary_script_revisions(settings):

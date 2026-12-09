@@ -1,138 +1,77 @@
-# 架构与接口协议
+# 架构与协作协议
 
-本项目模拟内容团队的文本与分镜生产。LangChain 负责 Prompt、结构化输出和搜索 Tool；LangGraph 负责节点调度、状态合并、条件路由、回退和人工暂停。四个 Agent 各自拥有独立职责，没有额外的自主工具循环。搜索由选题 Agent 确定性调用，平台适配采用真实的图并行分支。
+## 编排、依赖与 Shared Memory
 
-真实模型提供商由 `LLM_PROVIDER` 明确选择。DeepSeek 路径采用官方 `ChatDeepSeek`、`DEEPSEEK_API_KEY` 与工具调用结构化输出；OpenAI 路径保留 `ChatOpenAI`。提供商配置或凭据不正确时明确失败，不使用另一提供商或 Mock 替代。模型 SDK 自带重试均关闭，统一由 ModelGateway 管理调用预算。
+`workflow.py` 负责 LangGraph 节点、条件边、检查点与运行审计。它接受 `PipelineServices`，也兼容既有的 `backend`、`search_provider` 注入参数。`services.py` 负责装配 Mock 或真实模型、结构化调用网关、搜索适配器及会话生命周期。Agent 接收 `StructuredModel` 协议，可独立替换各自的实现。模型凭据和 HTTP 客户端留在适配器中。
 
-脚本 Prompt 按包含标点、英文和数字的字符数设置每秒不超过4字符的生成预算；审核代码的6字符/秒拒绝上限保持不变。修改时优先解决最新审核中的阻断项并重新核算所有镜头，避免为补充说明而让其他镜头再次超限。此约束来自真实集成中捕获的口播密度问题。
+`PipelineState` 是按 `run_id` 隔离的任务级 Shared Memory。类型化业务记录包含 `request`、检索计划、证据与排序、选题、脚本版本、审核历史、人工决定、改稿任务、分发草案和状态。节点从中取所需字段并交给 Agent，Agent 返回业务结果，Graph 节点提交状态。并行分支通过 reducer 合并事件、错误和平台草案。导出后可回看历史 JSON，恢复需要同一控制台会话或同一 Python 实例里的 `InMemorySaver` 检查点。跨运行长期记忆和向量数据库不在本实现中。
 
-## 工作流
+| Agent | 读取 | 写入与独立能力 |
+|---|---|---|
+| Topic | 品类、Brief、受众、目标时长 | 先生成 `SearchPlan`，按意图并发查找来源，清洗、去重、排序并校验引用 ID。计划、检索与选题各自落检查点 |
+| Script | 精简选题、引用证据、目标时长与当前改稿任务引用的脚本及反馈 | 写入下一份 `ScriptResult`，校验镜头号和时长合计，完成对应改稿交接 |
+| Review | Brief、当前脚本、引用证据、确定性规则和阈值 | 合并本地规则与六维审核，标注严重问题，保存 `ReviewResult`；驳回时建立改稿任务并更新候选 |
+| Distribution | 已通过或经明确人工批准的脚本、目标平台和引用元数据 | 运行独立平台适配分支，校验请求平台与输出一一对应，按请求顺序汇总草案 |
 
-```mermaid
+`RevisionTask` 用 `review_attempt` 指向审核记录，`base_revision` 指向审核所评脚本，人工任务另存 `human_decision_index`。Script 只消费当前未完成任务，把新脚本与 `result_revision` 同步写回。审核反馈、人工意见和版本正文各自保持一份，任务只保留关联。审核未通过时，自动流程不会分发。人工批准仍须通过确定性规则，原自动审核结果保留。
+
+~~~mermaid
 flowchart TD
-    Start([START]) --> Topic[Topic Agent：搜索工具 → 选题]
-    Topic -->|成功| Script[Script Agent：分镜生成 / 按反馈修改]
-    Script -->|Schema 通过| Review[Review Agent：确定性规则 + 六维评估]
-    Review -->|REJECT 且本轮次数小于上限| Script
-    Review -->|PASS| Fan[Distribution Agent：并行分发适配]
-    Review -->|REJECT 且达到上限，human 模式| Prepare[记录 awaiting_human]
-    Review -->|REJECT 且达到上限，fail 模式| Failed[记录失败]
-    Prepare --> Human{{人工节点 interrupt：脚本 + 全部审核历史}}
-    Human -->|approve：确定性规则仍须通过| Fan
-    Human -->|revise：有反馈且追加轮数未满| Reset[保存人工意见，重置本轮计数]
-    Reset --> Script
-    Human -->|abort| Cancel[取消]
-    Human -->|追加轮数超限 / 规则仍失败| Failed
-    Fan --> Douyin[抖音适配]
-    Fan --> Red[小红书适配]
-    Fan --> Bili[Bilibili 适配]
-    Douyin --> Join[等待三分支汇合，按请求顺序整理]
-    Red --> Join
-    Bili --> Join
-    Join -->|请求的平台全部成功| Success[生成方案；published=false]
-    Join -->|任一请求平台失败| Failed
-    Topic -->|工具 / 模型 / 协议错误| Failed
-    Script -->|模型 / 协议错误| Failed
-    Review -->|模型 / 协议错误| Failed
-    Success --> End([END])
-    Failed --> End
-    Cancel --> End
-```
+    Start([START]) --> Plan["Topic · 规划意图"]
+    Plan --> Retrieve["Topic · Tavily 并发检索与 Top-N"]
+    Retrieve --> Topic["Topic · 选题与出处"]
+    Topic --> Script["Script · 编写或修改"]
+    Script --> Review["Review · 本地校验与六维评估"]
+    Review -->|PASS| Fan["Distribution · 并行适配"]
+    Review -->|REJECT，仍有次数| Task["RevisionTask · 关联审核与脚本版本"]
+    Task --> Script
+    Review -->|REJECT，达到上限| Candidate["保留 NOT_APPROVED 最佳稿"]
+    Candidate -->|human| Human{"人工处理"}
+    Candidate -->|fail| Failed([失败，保留产物])
+    Human -->|要求修改| Task
+    Human -->|批准且符合规则| Fan
+    Human -->|取消| Cancelled([已取消])
+    Human -.->|规则冲突或修订耗尽| Failed
+    Fan -->|请求的平台均完成| End([END 成功])
+    Plan -.->|模型或预算错误| Failed
+    Retrieve -.->|检索或预算错误| Failed
+    Topic -.->|引用或预算错误| Failed
+    Script -.->|模型或预算错误| Failed
+    Review -.->|模型或预算错误| Failed
+    Fan -.->|任一平台或预算错误| Failed
+~~~
 
-未请求的平台分支立即返回空更新；汇合仍等待三个固定分支结束。各分支只写 reducer 字段，避免并行争写 `status`。通过屏障式测试验证三次模型调用实际重叠，而非只依赖流程图。
+[LangGraph 节点原图](workflow.mmd)
 
-## 数据协议 1.0
+## 多意图检索与上下文
 
-业务模型均为 Pydantic v2，拒绝额外字段，清理字符串首尾空白并验证必填文本。关键字段通过结构化对象传递，没有自然语言关键字段解析。`Draft` 是模型生成协议，`Result` 由代码补充受控元数据，防止模型编造关联 ID、执行时间或来源信息。
+1. 规划器输出 3–5 个互补意图，从一手公告、技术说明、应用案例、媒体解读和限制中选择。Pydantic 检查类型及规范化查询唯一性。当前日期提供给规划器，制片指令不进入 Tavily 查询。
+2. 最多三路并发。公告、案例与媒体检索使用 Tavily 新闻模式、最近一周。技术说明与限制使用通用检索，保留返回日期用于评分。每路按 `MAX_TOOL_ATTEMPTS` 有限重试，所有请求都计入 Run 次数。
+3. 删除常见跟踪参数和片段、规范化主机与路径，合并常见 URL 变体，保留实际发布方链接和业务参数。去重后只保留一份正文摘录。
+4. 将关键词匹配与 Tavily 相关分结合，过滤无匹配且低相关的来源。总分以相关性 60%、来源类型 18%、时效 12%、证据完整性 10% 加权。时效在 30 天内递减，缺日期时给中低分。来源类型按已知域名和路径判别，技术媒体、技术文档、发布方公告区别赋权。正文完整性由摘录长度和日期辅助判断。
+5. 取可配置的 Top-N。明确要求最近一周新闻时，有效日期的新闻结果优先入选，第一条引用必须从中选择。较早的文档可以作为背景；缺少合格新闻时保留检索记录并报告失败。记录每路请求结果、来源 URL、发文日期、综合分、分项分、命中意图及筛选原因。命中官方来源只说明出处可追溯，案例所称效果仍待人工或独立证据核验。某路失败而其他路有可用证据时可继续，所有路失败或预算触发时明确终止。
+6. Tavily 网页正文按现有规则清洗菜单、Cookie、页脚和重复文本，每条摘录上限 3,200 字符。选题只接收 Top-N，编导和审核只接收选题引用的证据，分发只读所需镜头及出处元数据。Mock 模拟同样的规划、检索、排序与筛选，但检索分和来源均为离线样例。
 
-| 协议 | 核心字段及约束 |
-|---|---|
-| `ContentRequest` | category、brief、audience、duration_seconds（15–300 秒）、platforms（非空、唯一、限定三平台） |
-| `SearchInput` / `SearchBundle` | category/query；provider、mode、searched_at、sources；空搜索结果明确失败 |
-| `Source` | source_id、title、url、snippet、published_at、retrieved_at、is_mock；模拟标记与搜索模式一致 |
-| `TopicDraft` / `TopicResult` | title、target_audience、expected_heat、heat_basis、recommendation_reason、core_idea、source_ids；Result 增加 category、推荐时长、完整搜索记录和 generation_mode |
-| `Shot` | shot_number、visual、dialogue、duration_seconds、bgm、transition、purpose；镜头号连续，必填字段完整 |
-| `ScriptDraft` / `ScriptResult` | title、target_audience、total_duration_seconds、hook、ending、shots、factual_source_ids；时长和严格一致；Result 增加 revision、generation_mode |
-| `ReviewAssessment` / `ReviewResult` | 六维评分、issues、suggestions、overall_reason；Result 增加 PASS/REJECT、rule_issues、attempt、script_revision、evaluation_mode |
-| `PlatformDraft` / `PlatformPlan` | title、description、tags、publishing_advice、content_format；Plan 的 platform 与 generation_mode 由代码写入 |
-| `DistributionResult` | plans、approval、mode=plan_only、published=false；只在全部请求平台完成后产生 |
-| `HumanDecision` / `HumanRecord` | action=approve/revise/abort、reviewer、feedback；修改必须有意见；Record 增加时间和脚本版本 |
-| `ErrorInfo` | node、kind、message、attempts、created_at；业务审核拒绝不属于 API 错误 |
-| `TraceEvent` | node、action、attempts、detail、created_at；成功事件保留实际调用次数 |
+## Run 级预算
 
-四类业务 `Result` 均携带 `run_id`、`schema_version=1.0`、UTC `created_at`。Source 的 `published_at` 保留搜索服务原始日期文本，`retrieved_at` 是系统检索时间，两者不能混用。原始模型输出和 HTTP 响应不写入错误信息，以免带出凭据或服务端敏感内容。
+默认总 Token 45,000，累计执行 180 秒，搜索请求 8 次，每轮自动审核 3 次。配置见 [环境变量模板](../.env.example)。Streamlit 的「单次运行资源预算」和 CLI 参数可覆盖该次 Run 的上限。人工恢复沿用同一 Run 的限制和账目。
 
-选题引用必须属于实际检索结果；脚本来源必须属于选题来源。引用校验仅证明来源 ID 可追踪，不能证明来源可信或断言得到来源支持。真实搜索只代表一周内新闻检索线索，不声称是平台热榜。
+模型调用前按消息模板、序列化输入和 Schema 预估输入。估算按非 ASCII 字符 1.5 Token、ASCII 字符 0.5 Token，加 512 Token 的封装余量，并连同每角色最大输出一起预留。这个参数取自本项目已观察的请求与响应，实际用量以服务商为准。DeepSeek 请求携带实际输出上限。并行平台分支可同时使用已获配额；空间暂时不足时等待其他调用结算，再按剩余容量发起请求。响应返回后释放预留，结构化解析失败也计入。无用量的真实调用保留预算估算并单独计数。Mock 无真实服务商 Token 读数，搜索次数与时长仍受限。
 
-### PipelineState
+每次请求、等待配额及重试退避都受累计执行时限约束。人工暂停再恢复时继续累计，等待操作的时间不计入。预算终止的状态为 `failed`，错误分别记录为 `budget_tokens`、`budget_time` 或 `budget_search`，并保留已完成阶段。服务商计量只能在响应后核实，实际用量超出估算时可能小幅越界。达到上限后停止后续请求，已发送的外部请求由服务商处理。
 
-`PipelineState` 为 LangGraph `TypedDict`，其中业务值是经过校验的 Pydantic 对象：
+可用余额等于上限减去服务商已报告用量、在途预留和未报告请求保留额度，最低显示为零。每次模型请求持有独立预留，结算时一次性释放，用量缺失的已发送请求才保留额度。`execution.budget` 记录触发节点、当前及峰值在途预留以及可用余额。发送前因 Token 预算被拦截时，`token_block` 记录输入估算和最低输出需求。Streamlit 分开展示审核退回与预算停机。Review 只收到当前稿，省略与选题或首尾镜头相同的字段，保留有差异的文本和事实证据。
 
-- 业务数据：request、topic、script、distribution、scripts（全部版本）、reviews（全部审核）。
-- 执行控制：run_id、schema_version、started_at、status、review_attempts、review_in_cycle、human_revisions、approval。
-- 人工输入与审计：human_feedback、human_decisions。
-- 并行追加字段：platform_plans、errors、events 使用 `operator.add` reducer。节点只提交增量，不原地修改共享对象。
+## 审核与候选稿
 
-status 取值为 running、awaiting_human、succeeded、failed、cancelled。`review_attempts` 是单次运行内已完成的自动审核总数；`review_in_cycle` 在人工要求追加修改时归零；模型重试不增加内容审核次数。
+脚本验证包括原选题标题和受众、总目标时长、分镜顺序、时长范围、引用 ID 与每秒 6 字符的口播密度上限。审核从相关性、结构、逻辑、节奏、受众与事实安全评分。任何阻断问题或低于阈值的维度都会驳回，可选建议仍能在通过时保留。
 
-## 审核默认规则
+每次驳回后在已审核的脚本中重算候选。先看是否同时满足事实安全阈值且没有严重或确定性问题，再看事实安全分、严重问题数、阻断问题数和其余五维总分；同分时保留较早审核的版本。候选记录只引用脚本版本与审核轮次，导出时由 JSON 和 Markdown 一并提供对应审核、评分、修改建议及未解决风险。自动通过时清除候选标记；人工处理失败或取消保留原候选。显式人工批准检查的是当前脚本，历史未通过候选保留原标签。
 
-这是当前工程的默认方案，**并非导师指定的正式评分标准**。
+## 编导交付物与历史兼容
 
-1. Pydantic 阻止缺字段、非法时长、镜头号不连续、总时长不匹配的对象进入 State。
-2. 审核代码检查选题/受众一致、需求总时长、来源集合、每镜头默认 2–20 秒、台词密度不超过每秒 6 字符。密度仅是粗略预警，不能代替配音测量。
-3. LLM 按 relevance、structure、logic、pacing、audience、facts_safety 六维给 0–5 分，默认各维至少 3 分。任一低分、有实质问题或确定性规则失败，即 REJECT。评分达标且 issues 为空时，可选 suggestions 随 PASS 结果保留，不单独触发修改循环。
-4. REJECT 后，Script Agent 收到当前脚本、最近一轮的去重问题与建议、已引用事实片段，以及有关的人工反馈。旧版本可在运行记录回看。低分却缺少修改建议时，代码补充对应维度。
+`deliverables.py` 由同一结构化脚本生成累计起止秒数，供页面比例条、分镜 CSV、XLSX 和 Markdown 共用。素材类型按画面关键词辅助归类，共用 BGM 合并镜头号；清单包含制作建议、授权、事实核验与待准备状态。CSV 使用 UTF-8 BOM，XLSX 包含分镜与素材两张表。ZIP 同时包含分镜 CSV、XLSX、素材 CSV、脚本 Markdown 和原始 Run JSON。导出不调用模型。
 
-## Agent 输入与 Token 记录
+历史 JSON 可以继续打开，旧记录缺少的规划、预算及交接不补造。公开仓库保留验证摘要与界面截图，完整真实 Run、导出文件和本机密钥留在本地。
 
-| 节点 | 传给模型的内容 |
-|---|---|
-| Topic | 创作需求、各候选来源的 ID、标题、URL、发文日期、来源模式及清洗后的原文片段 |
-| Script | Brief、选题标题、受众、创意、目标时长、已引用原文。修订时加入当前版本及最新意见 |
-| Review | Brief、精简选题、当前分镜、已引用原文、确定性规则问题和评分阈值 |
-| Distribution | 已通过脚本的台词、画面、时长、开场与结尾、目标平台和脚本引用元数据 |
-
-Tavily 的 Markdown 正文只在搜索适配器内用于选段。清洗去掉链接地址、菜单项、Cookie 提示、页脚和重复文本，并按标题、查询、Tavily 相关片段和限定条件排序。每条最多 3,200 字符，保留原顺序和出处。结果仅保存选段和原文本长度。来源 ID 仍由搜索适配器生成。创作输入和来源只作为数据传入，平台适配以通过的脚本为事实边界。
-
-ModelGateway 记录每次尝试的角色、平台、调用用时、结果和服务商返回的 input/output/total tokens。结构化解析失败仍可记录该次模型响应的用量。未收到读数时保存 null。多平台并行各有记录，人工恢复累加同一次任务的调用和实际执行时间。等待人工的时间不计入执行耗时。历史文件的旧格式提供总量和逐次基本用量。
-
-CLI 和 Streamlit 共同使用 ContentPipeline.run、resume 和 JSON 导出格式。成功导出以 distribution.plans 提供平台结果，失败导出可以展示仍有效的部分草案。Streamlit 用 LangGraph tasks 流标记实际开始、成功、拒绝及失败，最终分镜和指标来自图输出。下载文件可用于回看已有结果。
-
-## 失败、重试和终止
-
-| 情况 | 行为 |
-|---|---|
-| 模型超时、连接错误、429、5xx | 默认最多 3 次总调用，线性短退避；SDK 自带重试关闭 |
-| 结构化生成 Schema 失败 | 同一模型预算内重新生成，附通用校验反馈 |
-| 401、403、其他不可重试模型状态 | 立即返回 model 错误 |
-| 搜索超时、连接错误、429、5xx | 默认最多 2 次总调用；真实失败不静默转 Mock |
-| 空搜索结果 | 在工具总调用预算内重试；仍为空则返回明确 tool 错误 |
-| 畸形搜索响应、其他 HTTP 错误 | 返回 tool 错误，停止下游 |
-| 选题未知来源等生成后的业务协议失败 | 返回 schema 错误并结束，不把错误引用带往下游 |
-| 内容不通过 | 最多 3 次自动审核；默认人工暂停，可配置直接失败 |
-| 平台适配部分失败 | 保留已生成的局部草案，但整体 failed，distribution 不产生 |
-
-不捕获程序缺陷等所有异常：未知编程错误会暴露，避免伪装成可恢复 API 故障。`attempts` 表示总调用次数，配置值包含首次调用。recursion_limit 根据内容审核和人工追加轮数上界计算，作为 LangGraph 的最后约束。
-
-## 人工介入与恢复
-
-触发条件：某一自动审核轮已达到 max_review_attempts，且仍 REJECT。先独立写入 awaiting_human，再进入 `interrupt`。中断载荷包含 run_id、当前脚本、完整审核历史、允许操作和决策 JSON Schema。
-
-- approve：记录 human_override，保留原自动拒绝记录，重新检查确定性规则，通过后才生成分发方案。
-- revise：必须给反馈；默认最多追加 1 轮，每轮仍最多 3 次自动审核。总审核最多 6 次。
-- abort：记录 cancelled 并结束。
-
-恢复必须在**同一 `ContentPipeline` 实例**上，以原 run_id 调用 `resume`；内部使用 `Command(resume=...)`。无效决策在恢复前校验，检查点保持可用。人工节点在恢复时重新执行，因此 `interrupt` 之前不写副作用。
-
-项目采用 `InMemorySaver`。CLI `--interactive` 可在同进程完成暂停与继续。Streamlit 保留当前浏览器会话的待审任务和实例，每次执行重新创建当前事件循环使用的模型连接。导出 JSON 可回看结果，恢复入口由持有同一个内存检查点的会话提供。退出进程后检查点释放。
-
-## 参考文档
-
-- [LangGraph Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api)
-- [LangGraph Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts)
-- [LangGraph Streaming](https://docs.langchain.com/oss/python/langgraph/streaming)
-- [LangChain ChatOpenAI 结构化输出](https://docs.langchain.com/oss/python/integrations/chat/openai)
-- [Tavily Search HTTP API](https://docs.tavily.com/documentation/api-reference/endpoint/search)
-
-实现按安装环境中实际稳定版本验证，完整版本记录见 requirements-lock.txt。
+参考 [LangGraph Graph API](https://docs.langchain.com/oss/python/langgraph/use-graph-api)、[DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/)、[Tavily Search](https://docs.tavily.com/documentation/api-reference/endpoint/search)。

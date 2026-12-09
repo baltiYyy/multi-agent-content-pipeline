@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import operator
+import re
+import unicodedata
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
@@ -11,6 +13,8 @@ from typing_extensions import TypedDict
 
 Platform = Literal["抖音", "小红书", "Bilibili"]
 Status = Literal["running", "awaiting_human", "succeeded", "failed", "cancelled"]
+BudgetKind = Literal["budget_tokens", "budget_time", "budget_search"]
+Approval = Literal["automated", "human_override"]
 Text = Annotated[str, Field(min_length=1)]
 
 
@@ -41,6 +45,27 @@ class SearchInput(Contract):
     query: Text
 
 
+class SearchIntent(Contract):
+    kind: Literal["announcement", "technical_docs", "implementation", "coverage", "limitations"]
+    query: str = Field(min_length=4, max_length=160)
+    reason: str = Field(min_length=1, max_length=160)
+
+
+class SearchPlan(Contract):
+    intents: list[SearchIntent] = Field(min_length=3, max_length=5)
+
+    @model_validator(mode="after")
+    def complementary_intents(self) -> SearchPlan:
+        kinds = {intent.kind for intent in self.intents}
+        queries = {
+            tuple(sorted(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", i.query).casefold())))
+            for i in self.intents
+        }
+        if len(kinds) != len(self.intents) or len(queries) != len(self.intents):
+            raise ValueError("检索意图类型与规范化查询均须唯一")
+        return self
+
+
 class Source(Contract):
     source_id: Text
     title: Text
@@ -50,6 +75,7 @@ class Source(Contract):
     retrieved_at: datetime = Field(default_factory=utc_now)
     is_mock: bool
     raw_characters: int | None = Field(default=None, ge=0)
+    provider_score: float | None = Field(default=None, ge=0, le=1)
 
     @field_serializer("url")
     def serialize_url(self, value: HttpUrl) -> str:
@@ -63,12 +89,17 @@ class SearchBundle(Contract):
     mode: Literal["mock", "real"]
     searched_at: datetime = Field(default_factory=utc_now)
     sources: list[Source] = Field(min_length=1)
+    news_anchor_source_ids: list[str] | None = None
 
     @model_validator(mode="after")
     def provenance(self) -> SearchBundle:
         ids = [item.source_id for item in self.sources]
         if len(ids) != len(set(ids)):
             raise ValueError("重复 source_id")
+        if self.news_anchor_source_ids is not None and not set(
+            self.news_anchor_source_ids
+        ).issubset(ids):
+            raise ValueError("新闻主引用必须来自入选来源")
         if any(item.is_mock != (self.mode == "mock") for item in self.sources):
             raise ValueError("来源的模拟标记与搜索模式不一致")
         return self
@@ -98,6 +129,9 @@ class TopicResult(TopicDraft):
     def cited_sources_exist(self) -> TopicResult:
         if not set(self.source_ids).issubset({s.source_id for s in self.search.sources}):
             raise ValueError("选题引用了搜索结果以外的 source_id")
+        anchors = self.search.news_anchor_source_ids
+        if anchors is not None and self.source_ids[0] not in anchors:
+            raise ValueError("最近一周新闻任务的主引用必须来自有效发布日期的新闻来源")
         return self
 
 
@@ -146,6 +180,7 @@ class ReviewDimension(Contract):
 class ReviewAssessment(Contract):
     dimensions: list[ReviewDimension] = Field(min_length=6, max_length=6)
     issues: list[Text]
+    critical_issues: list[Text] = Field(default_factory=list)
     suggestions: list[Text]
     overall_reason: Text
 
@@ -153,6 +188,8 @@ class ReviewAssessment(Contract):
     def all_dimensions(self) -> ReviewAssessment:
         if len({d.dimension for d in self.dimensions}) != 6:
             raise ValueError("审核维度必须完整且不可重复")
+        if not set(self.critical_issues).issubset(self.issues):
+            raise ValueError("严重问题必须逐字对应问题清单")
         return self
 
 
@@ -186,7 +223,7 @@ class DistributionResult(Contract):
     created_at: datetime = Field(default_factory=utc_now)
     mode: Literal["plan_only"] = "plan_only"
     published: Literal[False] = False
-    approval: Literal["automated", "human_override"]
+    approval: Approval
     plans: list[PlatformPlan] = Field(min_length=1)
 
 
@@ -207,18 +244,102 @@ class HumanRecord(HumanDecision):
     script_revision: int = Field(ge=1)
 
 
+class RevisionTask(Contract):
+    requested_by: Literal["review", "human"]
+    review_attempt: int = Field(ge=1)
+    base_revision: int = Field(ge=1)
+    human_decision_index: int | None = Field(default=None, ge=0)
+    result_revision: int | None = Field(default=None, ge=2)
+
+    @model_validator(mode="after")
+    def valid_handoff(self) -> RevisionTask:
+        if (self.requested_by == "human") != (self.human_decision_index is not None):
+            raise ValueError("人工改稿任务必须关联人工决策")
+        if self.result_revision is not None and self.result_revision != self.base_revision + 1:
+            raise ValueError("改稿后必须产生下一个连续版本")
+        return self
+
+
+class RejectedCandidate(Contract):
+    status: Literal["NOT_APPROVED"] = "NOT_APPROVED"
+    script_revision: int = Field(ge=1)
+    review_attempt: int = Field(ge=1)
+    unresolved_risks: list[str]
+
+
 class ErrorInfo(Contract):
     node: Text
-    kind: Literal["model", "schema", "tool", "review_limit", "human_limit"]
+    kind: Literal["model", "schema", "tool", "review_limit", "human_limit"] | BudgetKind
     message: Text
-    attempts: int = Field(ge=1)
+    attempts: int = Field(ge=0)
     created_at: datetime = Field(default_factory=utc_now)
+
+
+class IntentSearchResult(Contract):
+    kind: Text
+    status: Literal["completed", "failed"]
+    attempts: int = Field(ge=0)
+    returned: int = Field(ge=0)
+    error: ErrorInfo | None = None
+
+
+class RankedSource(Contract):
+    title: Text
+    url: HttpUrl
+    published_at: str | None = None
+    source_type: Literal["official_announcement", "technical_docs", "tech_media", "other", "mock"]
+    intent_kinds: list[str]
+    score: float
+    relevance: float
+    freshness: float
+    evidence_quality: float
+    provider_score: float | None = None
+    reason: Text
+    selected_source_id: str | None = None
+
+    @field_serializer("url")
+    def serialize_url(self, value: HttpUrl) -> str:
+        return str(value)
+
+
+class SearchTrace(Contract):
+    top_n: int = Field(ge=1)
+    queries: list[IntentSearchResult]
+    duplicates: int = Field(ge=0)
+    ranking: list[RankedSource]
+
+
+class TokenBudgetBlock(Contract):
+    node: Text
+    attempt: int = Field(ge=1)
+    remaining_tokens: int = Field(ge=0)
+    input_estimate: int = Field(ge=0)
+    minimum_output: int = Field(ge=1)
+    required_tokens: int = Field(ge=1)
+
+
+class BudgetReport(Contract):
+    max_tokens: int = Field(gt=0)
+    max_seconds: float = Field(gt=0)
+    max_search_calls: int = Field(gt=0)
+    max_review_attempts: int = Field(gt=0)
+    reported_tokens: int | None = Field(default=None, ge=0)
+    unreported_calls: int = Field(ge=0)
+    unreported_reserved_tokens: int = Field(default=0, ge=0)
+    reserved_tokens: int | None = Field(default=None, ge=0)
+    peak_reserved_tokens: int | None = Field(default=None, ge=0)
+    remaining_tokens: int | None = Field(default=None, ge=0)
+    termination_node: str | None = None
+    token_block: TokenBudgetBlock | None = None
+    search_calls: int = Field(ge=0)
+    elapsed_seconds: float = Field(ge=0)
+    termination: BudgetKind | None = None
 
 
 class TraceEvent(Contract):
     node: Text
     action: Text
-    attempts: int = Field(default=1, ge=1)
+    attempts: int = Field(default=1, ge=0)
     detail: str = ""
     created_at: datetime = Field(default_factory=utc_now)
 
@@ -228,6 +349,9 @@ class PipelineState(TypedDict):
     run_id: str
     started_at: datetime
     request: ContentRequest
+    search_plan: SearchPlan | None
+    search_bundle: SearchBundle | None
+    search_trace: SearchTrace | None
     status: Status
     topic: TopicResult | None
     script: ScriptResult | None
@@ -236,9 +360,10 @@ class PipelineState(TypedDict):
     review_attempts: int
     review_in_cycle: int
     human_revisions: int
-    human_feedback: str
+    revision_tasks: list[RevisionTask]
+    best_candidate: RejectedCandidate | None
     human_decisions: list[HumanRecord]
-    approval: Literal["automated", "human_override"]
+    approval: Approval
     distribution: DistributionResult | None
     platform_plans: Annotated[list[PlatformPlan], operator.add]
     errors: Annotated[list[ErrorInfo], operator.add]

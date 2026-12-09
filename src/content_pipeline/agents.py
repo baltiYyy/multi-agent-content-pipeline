@@ -1,26 +1,41 @@
 """Business decisions live here; routing and counters live in workflow.py."""
 
+import asyncio
+
+from .budget import BudgetExceeded
 from .config import Settings
 from .models import (
+    Approval,
     ContentRequest,
+    DistributionResult,
+    ErrorInfo,
+    IntentSearchResult,
     Platform,
     PlatformDraft,
     PlatformPlan,
+    RejectedCandidate,
     ReviewAssessment,
     ReviewResult,
     ScriptDraft,
     ScriptResult,
+    SearchBundle,
+    SearchPlan,
+    SearchTrace,
     Source,
     TopicDraft,
     TopicResult,
     TraceEvent,
+    utc_now,
 )
-from .runtime import ModelGateway
+from .retrieval import rank_sources
+from .runtime import PipelineFailure, StructuredModel
 from .search import SearchService
 
 
 def source_context(source: Source, *, include_passage: bool = True) -> dict:
-    context = source.model_dump(mode="json", exclude={"retrieved_at", "raw_characters"})
+    context = source.model_dump(
+        mode="json", exclude={"retrieved_at", "raw_characters", "provider_score"}
+    )
     passage = context.pop("snippet")
     if include_passage:
         context["excerpt"] = passage
@@ -40,16 +55,77 @@ def script_context(script: ScriptResult) -> dict:
 
 
 class TopicAgent:
-    def __init__(self, model: ModelGateway, search: SearchService):
+    def __init__(self, model: StructuredModel, search: SearchService):
         self.model, self.search = model, search
 
-    async def run(self, request: ContentRequest, run_id: str):
-        # Production instructions belong in the model prompt, not in the news query.
-        focus = " 人工智能 AI 消费电子" if request.category == "科技" else ""
-        bundle, tool_attempts = await self.search.search(
-            request.category,
-            f"{request.category}{focus} 官方发布 最新新闻",
+    async def plan(self, request: ContentRequest) -> tuple[SearchPlan, int]:
+        context = request.model_dump(include={"category", "brief"})
+        context["current_date_utc"] = utc_now().date().isoformat()
+        return await self.model.generate("search_plan", SearchPlan, context)
+
+    async def retrieve(self, request: ContentRequest, plan: SearchPlan):
+        slots = asyncio.Semaphore(3)
+
+        async def query(intent):
+            try:
+                async with slots:
+                    bundle, attempts = await self.search.search(
+                        request.category, intent.query, kind=intent.kind
+                    )
+            except (PipelineFailure, BudgetExceeded) as exc:
+                return None, IntentSearchResult(
+                    kind=intent.kind,
+                    status="failed",
+                    attempts=exc.error.attempts,
+                    returned=0,
+                    error=exc.error,
+                )
+            return bundle, IntentSearchResult(
+                kind=intent.kind,
+                status="completed",
+                attempts=attempts,
+                returned=len(bundle.sources),
+            )
+
+        results = await asyncio.gather(*(query(intent) for intent in plan.intents))
+        top_n = self.search.settings.search_top_n
+        bundle, ranking, duplicates = rank_sources(
+            [
+                (intent, result)
+                for intent, (result, _) in zip(plan.intents, results, strict=True)
+                if result is not None
+            ],
+            request,
+            top_n,
         )
+        return bundle, SearchTrace(
+            top_n=top_n,
+            queries=[trace for _, trace in results],
+            duplicates=duplicates,
+            ranking=ranking,
+        )
+
+    @staticmethod
+    def search_error(bundle, trace: SearchTrace) -> ErrorInfo | None:
+        errors = [query.error for query in trace.queries if query.error is not None]
+        if budget := next((error for error in errors if error.kind.startswith("budget_")), None):
+            return budget
+        if bundle is not None:
+            if bundle.news_anchor_source_ids == []:
+                return ErrorInfo(
+                    node="topic.search",
+                    kind="tool",
+                    attempts=sum(q.attempts for q in trace.queries),
+                    message="检索到背景资料，但没有符合近一周日期要求的新闻主来源。",
+                )
+            return None
+        if errors:
+            return errors[0]
+        return ErrorInfo(
+            node="topic.search", kind="tool", attempts=1, message="未检索到与意图相关的可用来源。"
+        )
+
+    async def select(self, request: ContentRequest, run_id: str, bundle: SearchBundle):
         draft, attempts = await self.model.generate(
             "topic",
             TopicDraft,
@@ -58,6 +134,11 @@ class TopicAgent:
                 "search": {
                     "mode": bundle.mode,
                     "sources": [source_context(source) for source in bundle.sources],
+                    **(
+                        {"news_anchor_source_ids": bundle.news_anchor_source_ids}
+                        if bundle.news_anchor_source_ids
+                        else {}
+                    ),
                 },
             },
         )
@@ -70,11 +151,20 @@ class TopicAgent:
             search=bundle,
             generation_mode=self.model.mode,
         )
+        return topic, attempts
+
+    async def run(self, request: ContentRequest, run_id: str):
+        plan, plan_attempts = await self.plan(request)
+        bundle, trace = await self.retrieve(request, plan)
+        if error := self.search_error(bundle, trace):
+            raise PipelineFailure(error)
+        topic, attempts = await self.select(request, run_id, bundle)
         return topic, [
+            TraceEvent(node="topic.plan", action="completed", attempts=plan_attempts),
             TraceEvent(
                 node="topic.search",
                 action="completed",
-                attempts=tool_attempts,
+                attempts=sum(query.attempts for query in trace.queries),
                 detail=f"{bundle.provider}/{bundle.mode}",
             ),
             TraceEvent(node="topic", action="completed", attempts=attempts),
@@ -82,13 +172,21 @@ class TopicAgent:
 
 
 class ScriptAgent:
-    def __init__(self, model: ModelGateway):
+    def __init__(self, model: StructuredModel):
         self.model = model
 
-    async def run(self, state):
-        topic = state["topic"]
+    async def run(
+        self,
+        brief: str,
+        topic: TopicResult,
+        revision: int,
+        *,
+        previous: ScriptResult | None = None,
+        feedback: ReviewResult | None = None,
+        human_feedback: str = "",
+    ):
         payload = {
-            "brief": state["request"].brief,
+            "brief": brief,
             "topic": topic.model_dump(
                 include={
                     "title",
@@ -101,21 +199,19 @@ class ScriptAgent:
             ),
             "evidence": cited_context(topic),
         }
-        if previous := state["script"]:
+        if previous is not None:
             payload["previous_script"] = script_context(previous)
-            # The previous review concerns the current script; earlier feedback stays in the log.
-            if state["reviews"]:
-                latest = state["reviews"][-1]
-                payload["review_feedback"] = {
-                    "issues": list(dict.fromkeys(latest.issues)),
-                    "suggestions": [
-                        text
-                        for text in dict.fromkeys(latest.suggestions)
-                        if text not in latest.issues
-                    ],
-                }
-        if state["human_feedback"]:
-            payload["human_feedback"] = state["human_feedback"]
+        if feedback is not None:
+            payload["review_feedback"] = {
+                "issues": list(dict.fromkeys(feedback.issues)),
+                "suggestions": [
+                    text
+                    for text in dict.fromkeys(feedback.suggestions)
+                    if text not in feedback.issues
+                ],
+            }
+        if human_feedback:
+            payload["human_feedback"] = human_feedback
         draft, attempts = await self.model.generate(
             "script",
             ScriptDraft,
@@ -123,8 +219,8 @@ class ScriptAgent:
         )
         return ScriptResult(
             **draft.model_dump(),
-            run_id=state["run_id"],
-            revision=len(state["scripts"]) + 1,
+            run_id=topic.run_id,
+            revision=revision,
             generation_mode=self.model.mode,
         ), attempts
 
@@ -149,18 +245,67 @@ def check_script_rules(script: ScriptResult, topic: TopicResult, settings: Setti
     return issues
 
 
+def best_rejected_candidate(
+    scripts: list[ScriptResult],
+    reviews: list[ReviewResult],
+    threshold: int,
+) -> RejectedCandidate | None:
+    versions = {script.revision for script in scripts}
+    rejected = [r for r in reviews if r.status == "REJECT" and r.script_revision in versions]
+    if not rejected:
+        return None
+
+    def priority(review):
+        scores = {dimension.dimension: dimension.score for dimension in review.dimensions}
+        return (
+            not review.critical_issues
+            and not review.rule_issues
+            and scores["facts_safety"] >= threshold,
+            scores["facts_safety"],
+            -len(set(review.critical_issues + review.rule_issues)),
+            -len(set(review.issues)),
+            sum(scores[key] for key in ("relevance", "structure", "logic", "pacing", "audience")),
+            -review.attempt,
+        )
+
+    review = max(rejected, key=priority)
+    risks = list(dict.fromkeys(review.critical_issues + review.rule_issues + review.issues))
+    risks.extend(
+        f"{d.dimension} {d.score}/5：{d.reason}" for d in review.dimensions if d.score < threshold
+    )
+    return RejectedCandidate(
+        script_revision=review.script_revision,
+        review_attempt=review.attempt,
+        unresolved_risks=risks,
+    )
+
+
 class ReviewAgent:
-    def __init__(self, model: ModelGateway, settings: Settings):
+    def __init__(self, model: StructuredModel, settings: Settings):
         self.model, self.settings = model, settings
 
-    async def run(self, state):
-        topic, script = state["topic"], state["script"]
+    async def run(self, brief: str, topic: TopicResult, script: ScriptResult, attempt: int):
         rules = check_script_rules(script, topic, self.settings)
+        current_script = script_context(script)
+        # Matching metadata is already in topic; discrepant values are still material to Review.
+        for key, expected in (
+            ("title", topic.title),
+            ("target_audience", topic.target_audience),
+            ("total_duration_seconds", topic.recommended_duration_seconds),
+        ):
+            if current_script[key] == expected:
+                del current_script[key]
+        for key, dialogue in (
+            ("hook", script.shots[0].dialogue),
+            ("ending", script.shots[-1].dialogue),
+        ):
+            if current_script[key] == dialogue:
+                del current_script[key]
         assessment, attempts = await self.model.generate(
             "review",
             ReviewAssessment,
             {
-                "brief": state["request"].brief,
+                "brief": brief,
                 "topic": topic.model_dump(
                     include={
                         "title",
@@ -169,7 +314,7 @@ class ReviewAgent:
                         "recommended_duration_seconds",
                     }
                 ),
-                "script": script_context(script),
+                "script": current_script,
                 "evidence": cited_context(topic),
                 "rule_issues": rules,
                 "threshold": self.settings.review_min_score,
@@ -190,20 +335,33 @@ class ReviewAgent:
             issues=issues,
             suggestions=suggestions,
             rule_issues=rules,
-            run_id=state["run_id"],
-            attempt=state["review_attempts"] + 1,
-            script_revision=state["script"].revision,
+            run_id=script.run_id,
+            attempt=attempt,
+            script_revision=script.revision,
             status="REJECT" if rejected else "PASS",
             evaluation_mode=self.model.mode,
         ), attempts
 
 
 class DistributionAgent:
-    def __init__(self, model: ModelGateway):
+    def __init__(self, model: StructuredModel):
         self.model = model
 
-    async def run(self, state, platform: Platform):
-        topic, script = state["topic"], state["script"]
+    @staticmethod
+    def assemble(
+        run_id: str,
+        platforms: list[Platform],
+        plans: list[PlatformPlan],
+        approval: Approval,
+    ) -> DistributionResult:
+        by_platform = {plan.platform: plan for plan in plans}
+        if len(plans) != len(platforms) or set(by_platform) != set(platforms):
+            raise RuntimeError("平台分发汇合不完整，这是工作流配置错误")
+        return DistributionResult(
+            run_id=run_id, approval=approval, plans=[by_platform[p] for p in platforms]
+        )
+
+    async def run(self, topic: TopicResult, script: ScriptResult, platform: Platform):
         cues = script.model_dump(
             include={
                 "title": True,

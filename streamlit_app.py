@@ -8,7 +8,16 @@ import streamlit as st
 from pydantic import ValidationError
 
 from content_pipeline.config import Settings
-from content_pipeline.models import ContentRequest, HumanDecision
+from content_pipeline.deliverables import (
+    ASSET_COLUMNS,
+    candidate_files,
+    material_rows,
+    production_files,
+    production_zip,
+    storyboard_rows,
+    timecode,
+)
+from content_pipeline.models import ContentRequest, HumanDecision, ScriptResult
 from content_pipeline.run_data import (
     AGENT_NAMES,
     elapsed_seconds,
@@ -39,6 +48,9 @@ LABELS = {
     "completed": ("成功", "green"),
     "succeeded": ("已完成", "green"),
     "failed": ("失败", "red"),
+    "budget_tokens": ("Token 预算停机", "orange"),
+    "budget_time": ("时长预算停机", "orange"),
+    "budget_search": ("搜索预算停机", "orange"),
     "awaiting_human": ("等待人工处理", "orange"),
     "cancelled": ("已取消", "gray"),
     "PASS": ("通过", "green"),
@@ -55,6 +67,25 @@ DIMENSIONS = {
     "pacing": "节奏",
     "audience": "受众",
     "facts_safety": "事实与安全",
+}
+INTENTS = {
+    "announcement": "一手公告",
+    "technical_docs": "技术文档",
+    "implementation": "应用案例",
+    "coverage": "媒体解读",
+    "limitations": "限制与边界",
+}
+SOURCE_TYPES = {
+    "official_announcement": "一手公告 / 博客",
+    "technical_docs": "技术文档",
+    "tech_media": "媒体报道",
+    "other": "其他来源",
+    "mock": "Mock 模拟",
+}
+BUDGET_REASONS = {
+    "budget_tokens": "Token 预算不足或已耗尽",
+    "budget_time": "运行时长达到上限",
+    "budget_search": "搜索调用次数达到上限",
 }
 
 
@@ -75,7 +106,30 @@ def field(label, value):
 
 
 def saved_events(record):
-    return [(event["node"], event["action"]) for event in record.get("events", [])]
+    legacy = {
+        error["node"]: error["kind"]
+        for error in record.get("errors", [])
+        if error["kind"] in BUDGET_REASONS
+    }
+    for alias in ("search_plan", "topic.search"):
+        if alias in legacy:
+            legacy.setdefault("topic", legacy[alias])
+    events = []
+    for event in record.get("events", []):
+        node, action = event["node"], event["action"]
+        events.append((node, legacy.get(node, action) if action == "failed" else action))
+    return events
+
+
+def display_status(record):
+    if record["status"] == "failed":
+        budget = (record.get("execution") or {}).get("budget") or {}
+        if budget.get("termination") in BUDGET_REASONS:
+            return budget["termination"]
+        for error in record.get("errors", []):
+            if error["kind"] in BUDGET_REASONS:
+                return error["kind"]
+    return record["status"]
 
 
 def rollback_paths(events):
@@ -94,7 +148,7 @@ def rollback_paths(events):
         elif node == "review":
             if active is not None:
                 active["Review"] = action
-            if action in {"PASS", "REJECT", "failed"}:
+            if action in {"PASS", "REJECT", "failed"} or action in BUDGET_REASONS:
                 active = None
                 rejected = action == "REJECT"
     return paths
@@ -102,7 +156,7 @@ def rollback_paths(events):
 
 def draw_progress(slot, events, platforms, *, state=None):
     statuses = {node.removeprefix("distribution."): action for node, action in events}
-    terminal = state in {"succeeded", "awaiting_human", "failed", "cancelled"}
+    terminal = state in {"succeeded", "awaiting_human", "failed", "cancelled", *BUDGET_REASONS}
     empty_state = "unrecorded" if terminal else "waiting"
     if terminal:
         statuses = {
@@ -112,6 +166,8 @@ def draw_progress(slot, events, platforms, *, state=None):
     children = [statuses.get(platform, empty_state) for platform in platforms]
     if "failed" in children:
         distribution = "failed"
+    elif stopped := next((child for child in children if child in BUDGET_REASONS), None):
+        distribution = stopped
     elif children and all(child == "planned" for child in children):
         distribution = "completed"
     elif not terminal and (
@@ -181,6 +237,29 @@ def sidebar_controls():
             model_col, search_col = st.columns(2, gap="small")
             llm = model_col.selectbox("LLM 模式", ["Mock", "Real"])
             search = search_col.selectbox("搜索模式", ["Mock", "Tavily"])
+            with st.expander("单次运行资源预算"):
+                max_tokens = st.number_input(
+                    "Run Token 上限",
+                    min_value=1,
+                    step=1000,
+                    value=None,
+                    placeholder="45,000（默认）",
+                    help="留空使用 MAX_RUN_TOKENS 配置，未配置时为 45,000。",
+                )
+                max_seconds = st.number_input(
+                    "Run 时长上限（秒）",
+                    min_value=0.1,
+                    max_value=3600.0,
+                    value=None,
+                    placeholder="180（默认）",
+                )
+                max_searches = st.number_input(
+                    "Run 搜索次数上限",
+                    min_value=1,
+                    max_value=50,
+                    value=None,
+                    placeholder="8（默认）",
+                )
             with st.expander("Mock 审核演示"):
                 scenario = st.selectbox(
                     "审核场景",
@@ -195,6 +274,7 @@ def sidebar_controls():
         st.divider()
         st.subheader("运行记录")
         demos = {
+            "导师整改真实运行": ROOT / "runs" / "mentor_real_news_verified.json",
             "优化后真实运行": ROOT / "runs" / "optimized_verified_run.json",
             "原始真实运行": ROOT / "runs" / "real_run.json",
             "Mock 示例": ROOT / "reports" / "mock_run.json",
@@ -227,6 +307,15 @@ def sidebar_controls():
                 llm_mode=llm.lower(),
                 llm_provider="deepseek",
                 search_mode=search.lower(),
+                **{
+                    key: value
+                    for key, value in {
+                        "max_run_tokens": max_tokens,
+                        "max_run_seconds": max_seconds,
+                        "max_search_calls": max_searches,
+                    }.items()
+                    if value is not None
+                },
             )
             pipeline = ContentPipeline(
                 settings, mock_scenario=scenario if llm == "Mock" else "pass"
@@ -302,6 +391,7 @@ def show_topic(record):
     topic = record.get("topic")
     if not topic:
         st.info("当前运行尚无选题。")
+        show_search_trace(record)
         return
     heat = {"low": "低", "medium": "中", "high": "高"}[topic["expected_heat"]]
     mode = "Mock 生成" if topic["generation_mode"] == "mock" else "真实模型生成"
@@ -340,6 +430,50 @@ def show_topic(record):
         f'<section class="pipeline-card"><h3>检索来源</h3>'
         f'<ul class="pipeline-sources">{"".join(sources)}</ul></section>'
     )
+    show_search_trace(record)
+
+
+def show_search_trace(record):
+    plan = record.get("search_plan")
+    if not plan:
+        return
+    trace = record.get("search_trace") or {}
+    queries = {query["kind"]: query for query in trace.get("queries", [])}
+    with st.expander("检索意图与 Top-N 排序"):
+        st.subheader("检索意图")
+        for intent in plan["intents"]:
+            query = queries.get(intent["kind"])
+            st.markdown(f"**{INTENTS[intent['kind']]}**")
+            st.text(intent["query"])
+            st.caption(intent["reason"])
+            if query:
+                details = f"{query['attempts']} 次调用 · 返回 {query['returned']} 条"
+                if error := query.get("error"):
+                    details += f" · {error['message']}"
+                st.caption(details)
+        if not trace:
+            return
+        st.subheader(f"Top-{trace['top_n']} 来源排序")
+        st.caption(
+            f"合并 {trace['duplicates']} 条重复结果。分数用于来源排序，"
+            "企业公告中的效果主张仍需核验。"
+        )
+        for rank, source in enumerate(trace["ranking"], 1):
+            title = escape(source["title"])
+            if source["source_type"] != "mock":
+                url = escape(source["url"], quote=True)
+                title = f'<a href="{url}" target="_blank" rel="noopener noreferrer">{title}</a>'
+            source_type = SOURCE_TYPES[source["source_type"]]
+            source_id = source.get("selected_source_id") or "未入选"
+            score = f"{source['score']:.2f}"
+            st.html(
+                '<article class="pipeline-card pipeline-ranked-source">'
+                f"<h4>{rank}. {title}</h4>"
+                f'<div class="pipeline-pills">{pill(source_type)}{pill(source_id, "blue")}'
+                f"{pill(score)}</div>"
+                f"<p>{escape(source.get('published_at') or '日期未记录')}"
+                f" · {escape(source['reason'])}</p></article>"
+            )
 
 
 def show_script(record):
@@ -359,25 +493,37 @@ def show_script(record):
         width=180,
     )
     script = scripts[revision]
-    timeline = []
-    start = 0
-    for shot in script["shots"]:
-        end = start + shot["duration_seconds"]
-        interval = f"{start // 60:02}:{start % 60:02}–{end // 60:02}:{end % 60:02}"
-        timeline.append((shot, interval))
-        start = end
+    script_model = ScriptResult.model_validate(script)
+    segments = storyboard_rows(script_model)
+    timeline = [
+        (shot, f"{timecode(row['start'])}–{timecode(row['end'])}")
+        for shot, row in zip(script["shots"], segments, strict=True)
+    ]
     rows = "".join(
         f'<tr><th scope="row">{shot["shot_number"]:02}</th><td>{interval}</td>'
         f"<td>{shot['duration_seconds']} 秒</td><td>{escape(shot['purpose'])}</td></tr>"
         for shot, interval in timeline
     )
     duration = f"{len(timeline)} 个镜头 · {script['total_duration_seconds']} 秒"
+    target = record["request"]["duration_seconds"]
+    actual = segments[-1]["end"]
+    bars = "".join(
+        f'<li style="flex: {row["seconds"]} 1 0" title="镜头 {row["shot"]} · '
+        f"{timecode(row['start'])}–{timecode(row['end'])} · {row['seconds']} 秒"
+        f'">{row["shot"]}</li>'
+        for row in segments
+    )
+    match = "符合目标时长" if actual == target else "与目标时长不一致"
+    match_color = "green" if actual == target else "orange"
     st.html(
         '<section class="pipeline-card">'
         '<div class="pipeline-section-heading"><h3>镜头概览</h3>'
         f"{pill(duration, 'blue')}"
         '</div><div class="pipeline-grid script-intro">'
         f"{field('开场', script['hook'])}{field('结尾', script['ending'])}</div>"
+        f'<ol class="pipeline-duration-bar" aria-label="按时长比例排列的镜头">{bars}</ol>'
+        f'<p class="pipeline-muted">合计 {actual} 秒 · 目标 {target} 秒 '
+        f"{pill(match, match_color)}</p>"
         '<table class="pipeline-table" aria-label="镜头概览">'
         '<thead><tr><th scope="col">镜头</th><th scope="col">时间轴</th>'
         '<th scope="col">时长</th><th scope="col">镜头目的</th></tr></thead>'
@@ -393,9 +539,62 @@ def show_script(record):
                 f"{field('BGM', shot['bgm'])}{field('转场', shot['transition'])}"
                 f"{field('镜头目的', shot['purpose'])}</div>"
             )
+    with st.expander("素材清单"):
+        st.caption("从当前分镜提取的制作需求。请按实际素材确认授权和核验状态。")
+        st.dataframe(
+            [
+                {label: row[key] for key, label in ASSET_COLUMNS.items()}
+                for row in material_rows(script_model)
+            ],
+            hide_index=True,
+        )
+    with st.expander("编导交付下载"):
+        files = production_files(record, script_model)
+        downloads = [
+            ("分镜 CSV", "storyboard.csv", "text/csv"),
+            (
+                "分镜与素材 XLSX",
+                "production.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ),
+            ("素材清单 CSV", "materials.csv", "text/csv"),
+            ("脚本 Markdown", "script.md", "text/markdown"),
+            ("运行 JSON", "run.json", "application/json"),
+        ]
+        for label, name, mime in downloads:
+            st.download_button(
+                label,
+                files[name],
+                file_name=name,
+                mime=mime,
+                key=f"export-{name}",
+                on_click="ignore",
+            )
+        st.download_button(
+            "下载完整编导 ZIP",
+            production_zip(files),
+            file_name=f"production_v{revision}.zip",
+            mime="application/zip",
+            on_click="ignore",
+        )
 
 
 def show_reviews(record):
+    candidate = record.get("best_candidate")
+    if candidate:
+        st.warning(
+            f"最佳未通过候选稿 · NOT_APPROVED · 脚本 V{candidate['script_revision']} "
+            f"· 第 {candidate['review_attempt']} 次审核"
+        )
+        if candidate["unresolved_risks"]:
+            st.markdown("**未解决风险**")
+            for risk in candidate["unresolved_risks"]:
+                st.text(f"• {risk}")
+        for name, data in candidate_files(record).items():
+            label = "Markdown" if name.endswith(".md") else "JSON"
+            st.download_button(
+                f"下载候选稿与审核意见（{label}）", data, file_name=name, on_click="ignore"
+            )
     reviews = record.get("reviews", [])
     if not reviews:
         st.info("当前运行尚无审核记录。")
@@ -406,7 +605,10 @@ def show_reviews(record):
     )
     for review in reversed(reviews):
         label = f"第 {review['attempt']} 次 · 脚本 V{review['script_revision']} · "
-        with st.expander(label + LABELS[review["status"]][0], expanded=review is reviews[-1]):
+        expanded = review is reviews[-1] or (
+            candidate is not None and review["attempt"] == candidate["review_attempt"]
+        )
+        with st.expander(label + LABELS[review["status"]][0], expanded=expanded):
             scores = "".join(
                 f"<li><span>{DIMENSIONS[item['dimension']]}</span>"
                 f"<strong>{item['score']}<small> / 5</small></strong>"
@@ -464,6 +666,13 @@ def metric_value(value, suffix=""):
     return f"{value:,}{suffix}" if type(value) is int and value >= 0 else "未记录"
 
 
+def recorded_reservation(call):
+    if type(reserved := call.get("reserved_tokens")) is int:
+        return reserved
+    inputs, outputs = call.get("input_token_estimate"), call.get("output_token_limit")
+    return inputs + outputs if type(inputs) is int and type(outputs) is int else None
+
+
 def seconds_label(value):
     if type(value) in (int, float) and isfinite(value) and value >= 0:
         return f"{value:.2f} 秒"
@@ -474,6 +683,40 @@ def show_metrics(record):
     calls = execution_calls(record)
     elapsed = elapsed_seconds(record)
     execution = record.get("execution") or {}
+    if budget := execution.get("budget"):
+        with st.container(border=True):
+            st.subheader("Run 资源预算")
+            st.write(
+                f"Token {metric_value(budget.get('reported_tokens'))} / {budget['max_tokens']:,} · "
+                f"执行时长 {seconds_label(budget['elapsed_seconds'])} "
+                f"/ {budget['max_seconds']:g} 秒"
+            )
+            st.write(
+                f"搜索 {budget['search_calls']} / {budget['max_search_calls']} 次 · "
+                f"每轮自动审核上限 {budget['max_review_attempts']} 次"
+            )
+            held = budget.get("unreported_reserved_tokens", 0)
+            active = budget.get("reserved_tokens")
+            available = budget.get("remaining_tokens")
+            if available is None and budget.get("reported_tokens") is not None:
+                # Imported records hold no pending requests and predate reservation snapshots.
+                active = 0
+                available = max(0, budget["max_tokens"] - budget["reported_tokens"] - held)
+            st.caption(
+                f"可用 {metric_value(available)} Token · 在途预留 {metric_value(active)} · "
+                f"未报告保留 {held:,}（{budget['unreported_calls']} 次） · "
+                f"在途峰值 {metric_value(budget.get('peak_reserved_tokens'))}"
+            )
+            if reason := budget.get("termination"):
+                st.warning(BUDGET_REASONS[reason])
+            if block := budget.get("token_block"):
+                st.write(
+                    f"{block['node']} 第 {block['attempt']} 次请求未发送。"
+                    f"输入估算 {block['input_estimate']:,} + "
+                    f"最低输出 {block['minimum_output']:,} = "
+                    f"{block['required_tokens']:,} Token，"
+                    f"当时可用 {block['remaining_tokens']:,} Token。"
+                )
     topic = record.get("topic") or {}
     models = sorted({call["model"] for call in calls if isinstance(call.get("model"), str)})
     requested = execution.get("requested_model")
@@ -490,7 +733,7 @@ def show_metrics(record):
     with st.container(border=True, key="run_summary", gap="small"):
         st.html(
             '<div class="pipeline-section-heading"><h3>执行概览</h3>'
-            f"{status_pill(record['status'])}</div>"
+            f"{status_pill(display_status(record))}</div>"
         )
         for column, (label, value) in zip(
             st.columns(3, gap="small"),
@@ -551,6 +794,7 @@ def show_metrics(record):
                         "尝试": metric_value(call.get("attempt")),
                         "耗时": seconds_label(call.get("elapsed_seconds")),
                         "结果": call.get("outcome") or "未记录",
+                        "请求预留": metric_value(recorded_reservation(call)),
                         **{label: metric_value(call.get(key)) for key, label in metrics.items()},
                     }
                     for call in calls
@@ -567,11 +811,11 @@ def show_metrics(record):
         rows = "".join(
             "<tr>"
             f'<th scope="row">{escape(event["node"])}</th>'
-            f"<td>{status_pill(event['action'])}</td>"
+            f"<td>{status_pill(action)}</td>"
             f"<td>{metric_value(event.get('attempts'))}</td>"
             f"<td>{escape(event.get('detail') or '—')}</td>"
             f"<td>{escape(event.get('created_at') or '未记录')}</td></tr>"
-            for event in events
+            for event, (_, action) in zip(events, saved_events(record), strict=True)
         )
         st.html(
             '<div class="pipeline-table-wrap"><table class="pipeline-table pipeline-events">'
@@ -594,10 +838,19 @@ def show_results(record):
             on_click="ignore",
             width="stretch",
         )
+    budget_errors = [e for e in record.get("errors", []) if e["kind"] in BUDGET_REASONS]
+    if budget_errors:
+        budget = (record.get("execution") or {}).get("budget") or {}
+        node = budget.get("termination_node") or budget_errors[0]["node"]
+        reason = BUDGET_REASONS[budget_errors[0]["kind"]]
+        st.warning(f"资源预算终止 · {node} · {reason}。已完成的产物可在分镜与审核页查看。")
+        if record.get("best_candidate"):
+            st.info("可下载最佳未通过稿及关联审核意见，交由人工处理。")
     for error in record.get("errors", []):
-        st.error(f"{error['node']} · {error['message']}（{error['attempts']} 次）")
+        if error["kind"] not in BUDGET_REASONS:
+            st.error(f"{error['node']} · {error['message']}（{error['attempts']} 次）")
     tabs = st.tabs(
-        ["选题", "分镜", "审核", "分发", "运行指标"],
+        ["选题", "分镜", "审核", "分发", "协作 Memory", "运行指标"],
         default="运行指标" if not record.get("topic") else "选题",
     )
     for tab, render in zip(
@@ -609,6 +862,51 @@ def show_results(record):
             render(record)
     with tabs[-1]:
         show_metrics(record)
+    with tabs[-2]:
+        show_memory(record)
+
+
+def show_memory(record):
+    st.subheader("任务级 Shared Memory")
+    st.caption(f"当前任务 · {LABELS.get(record['status'], (record['status'],))[0]}")
+    st.text(record["request"]["brief"])
+    topic = record.get("topic") or {}
+    sources = (topic.get("search") or record.get("search_bundle") or {}).get("sources", [])
+    for column, label, count in zip(
+        st.columns(3),
+        ("检索依据", "脚本版本", "审核记录"),
+        (len(sources), len(record.get("scripts", [])), len(record.get("reviews", []))),
+        strict=True,
+    ):
+        column.metric(label, count)
+    st.subheader("结构化改稿交接")
+    tasks = record.get("revision_tasks")
+    if not tasks:
+        st.info("当前记录没有改稿交接。")
+        return
+    st.dataframe(
+        [
+            {
+                "交接": "Review → Script" if task["requested_by"] == "review" else "人工 → Script",
+                "审核轮次": task["review_attempt"],
+                "基础版本": task["base_revision"],
+                "产出版本": task.get("result_revision"),
+                "状态": "已交付" if task.get("result_revision") else "未交付",
+            }
+            for task in tasks
+        ],
+        hide_index=True,
+    )
+    reviews = {review["attempt"]: review for review in record.get("reviews", [])}
+    for task in tasks:
+        review = reviews.get(task["review_attempt"])
+        if review:
+            with st.expander(f"查看第 {review['attempt']} 次审核交接意见"):
+                for item in dict.fromkeys(review["issues"] + review["suggestions"]):
+                    st.text(f"• {item}")
+                index = task.get("human_decision_index")
+                if index is not None and index < len(record.get("human_decisions", [])):
+                    st.text(record["human_decisions"][index]["feedback"])
 
 
 def main():
@@ -628,7 +926,10 @@ def main():
         record = st.session_state.get("record")
     if record:
         draw_progress(
-            progress, saved_events(record), record["request"]["platforms"], state=record["status"]
+            progress,
+            saved_events(record),
+            record["request"]["platforms"],
+            state=display_status(record),
         )
         human_review(record, progress)
         show_results(record)

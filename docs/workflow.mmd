@@ -5,6 +5,8 @@ config:
 ---
 graph TD;
 	__start__([<p>__start__</p>]):::first
+	plan_search(plan_search)
+	retrieve(retrieve)
 	topic(topic)
 	script(script)
 	review(review)
@@ -17,7 +19,7 @@ graph TD;
 	xiaohongshu(xiaohongshu)
 	bilibili(bilibili)
 	__end__([<p>__end__</p>]):::last
-	__start__ --> topic;
+	__start__ --> plan_search;
 	bilibili --> finish;
 	distribute --> bilibili;
 	distribute --> douyin;
@@ -27,7 +29,12 @@ graph TD;
 	human -.-> finish;
 	human -.-> script;
 	limit_failed --> finish;
-	prepare_human --> human;
+	plan_search -.-> finish;
+	plan_search -.-> retrieve;
+	prepare_human -.-> finish;
+	prepare_human -.-> human;
+	retrieve -.-> finish;
+	retrieve -.-> topic;
 	review -.-> distribute;
 	review -.-> finish;
 	review -.-> limit_failed;
