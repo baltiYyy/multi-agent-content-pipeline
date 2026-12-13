@@ -59,6 +59,17 @@ def test_mock_review_rollback_and_script_versions(monkeypatch):
     assert sum(expander.label.startswith("镜头 ") for expander in app.expander) == 6
 
 
+def test_long_video_shows_chapters_and_proportional_timeline():
+    app = AppTest.from_file(str(ROOT / "streamlit_app.py"), default_timeout=20).run()
+    next(widget for widget in app.number_input if widget.label == "视频时长（秒）").set_value(300)
+    button(app, "开始生产").click().run()
+    assert not app.exception
+    assert app.session_state.record["status"] == "succeeded"
+    assert any("分段大纲 · 5 段" == item.label for item in app.expander)
+    assert "05:00" in html(app) and "符合目标时长" in html(app)
+    assert any(item.label == "下载完整编导 ZIP" for item in app.get("download_button"))
+
+
 def test_waiting_human_and_actual_resume(monkeypatch):
     monkeypatch.setenv("ON_REVIEW_LIMIT", "human")
     monkeypatch.setenv("MAX_REVIEW_ATTEMPTS", "1")

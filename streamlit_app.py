@@ -27,6 +27,7 @@ from content_pipeline.run_data import (
     usage_totals,
 )
 from content_pipeline.runtime import json_data
+from content_pipeline.source_policy import default_source_policy
 from content_pipeline.workflow import ContentPipeline
 
 ROOT = Path(__file__).resolve().parent
@@ -68,19 +69,10 @@ DIMENSIONS = {
     "audience": "受众",
     "facts_safety": "事实与安全",
 }
-INTENTS = {
-    "announcement": "一手公告",
-    "technical_docs": "技术文档",
-    "implementation": "应用案例",
-    "coverage": "媒体解读",
-    "limitations": "限制与边界",
-}
-SOURCE_TYPES = {
-    "official_announcement": "一手公告 / 博客",
-    "technical_docs": "技术文档",
-    "tech_media": "媒体报道",
-    "other": "其他来源",
-    "mock": "Mock 模拟",
+SOURCE_POLICY = default_source_policy()
+ESTIMATE_BASES = {
+    "history": "历史校准",
+    "conservative_default": "保守默认",
 }
 BUDGET_REASONS = {
     "budget_tokens": "Token 预算不足或已耗尽",
@@ -439,11 +431,15 @@ def show_search_trace(record):
         return
     trace = record.get("search_trace") or {}
     queries = {query["kind"]: query for query in trace.get("queries", [])}
+    intents = SOURCE_POLICY.category(record["request"]["category"]).intents
     with st.expander("检索意图与 Top-N 排序"):
         st.subheader("检索意图")
         for intent in plan["intents"]:
             query = queries.get(intent["kind"])
-            st.markdown(f"**{INTENTS[intent['kind']]}**")
+            label = (query or {}).get("label")
+            default = intents.get(intent["kind"])
+            label = label or (default.label if default else intent["kind"])
+            st.html(f"<strong>{escape(label)}</strong>")
             st.text(intent["query"])
             st.caption(intent["reason"])
             if query:
@@ -463,7 +459,10 @@ def show_search_trace(record):
             if source["source_type"] != "mock":
                 url = escape(source["url"], quote=True)
                 title = f'<a href="{url}" target="_blank" rel="noopener noreferrer">{title}</a>'
-            source_type = SOURCE_TYPES[source["source_type"]]
+            kind = SOURCE_POLICY.kinds.get(source["source_type"])
+            source_type = source.get("source_label") or (
+                kind.label if kind else source["source_type"]
+            )
             source_id = source.get("selected_source_id") or "未入选"
             score = f"{source['score']:.2f}"
             st.html(
@@ -504,8 +503,8 @@ def show_script(record):
         f"<td>{shot['duration_seconds']} 秒</td><td>{escape(shot['purpose'])}</td></tr>"
         for shot, interval in timeline
     )
-    duration = f"{len(timeline)} 个镜头 · {script['total_duration_seconds']} 秒"
-    target = record["request"]["duration_seconds"]
+    duration = f"{len(timeline)} 个镜头 · {script_model.total_duration_seconds} 秒"
+    target = script_model.target_duration_seconds or record["request"]["duration_seconds"]
     actual = segments[-1]["end"]
     bars = "".join(
         f'<li style="flex: {row["seconds"]} 1 0" title="镜头 {row["shot"]} · '
@@ -529,6 +528,24 @@ def show_script(record):
         '<th scope="col">时长</th><th scope="col">镜头目的</th></tr></thead>'
         f"<tbody>{rows}</tbody></table></section>"
     )
+    if script_model.chapters:
+        with st.expander(f"分段大纲 · {len(script_model.chapters)} 段"):
+            st.text(script_model.continuity)
+            st.dataframe(
+                [
+                    {
+                        "章节": chapter.title,
+                        "时间": (
+                            f"{timecode(segments[chapter.first_shot - 1]['start'])}–"
+                            f"{timecode(segments[chapter.last_shot - 1]['end'])}"
+                        ),
+                        "目标": chapter.goal,
+                    }
+                    for chapter in script_model.chapters
+                ],
+                hide_index=True,
+                width="stretch",
+            )
     for index, (shot, interval) in enumerate(timeline):
         label = f"镜头 {shot['shot_number']:02} · {interval} · {shot['duration_seconds']} 秒"
         with st.expander(label, expanded=index == 0):
@@ -710,6 +727,11 @@ def show_metrics(record):
             if reason := budget.get("termination"):
                 st.warning(BUDGET_REASONS[reason])
             if block := budget.get("token_block"):
+                basis = ESTIMATE_BASES.get(block.get("input_estimate_basis"), "未记录")
+                st.caption(
+                    f"输入估算依据 {basis} · 基础估算 "
+                    f"{metric_value(block.get('base_input_estimate'))} Token"
+                )
                 st.write(
                     f"{block['node']} 第 {block['attempt']} 次请求未发送。"
                     f"输入估算 {block['input_estimate']:,} + "
@@ -790,11 +812,16 @@ def show_metrics(record):
                     {
                         "序号": metric_value(call.get("call")),
                         "Agent": AGENT_NAMES.get(call.get("agent"), "未标注"),
+                        "任务": call.get("task") or "未记录",
                         "平台": call.get("platform") or "未标注",
                         "尝试": metric_value(call.get("attempt")),
                         "耗时": seconds_label(call.get("elapsed_seconds")),
                         "结果": call.get("outcome") or "未记录",
                         "请求预留": metric_value(recorded_reservation(call)),
+                        "基础估算": metric_value(call.get("base_input_token_estimate")),
+                        "预留输入": metric_value(call.get("input_token_estimate")),
+                        "估算依据": ESTIMATE_BASES.get(call.get("input_estimate_basis"), "未记录"),
+                        "历史样本": metric_value(call.get("input_estimate_samples")),
                         **{label: metric_value(call.get(key)) for key, label in metrics.items()},
                     }
                     for call in calls

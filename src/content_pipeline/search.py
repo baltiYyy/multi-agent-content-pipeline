@@ -12,6 +12,7 @@ from .config import Settings
 from .evidence import source_excerpt
 from .models import ErrorInfo, SearchBundle, SearchInput, Source
 from .runtime import PipelineFailure
+from .source_policy import SourcePolicy, default_source_policy
 
 # Explicit synthetic fixtures, not a news feed or platform statistics.
 MOCK_ANGLES = {
@@ -33,11 +34,15 @@ class EmptySearchResults(ValueError):
 
 
 class MockSearch:
+    def __init__(self, policy: SourcePolicy | None = None):
+        self.policy = policy or default_source_policy()
+
     async def search(self, category: str, query: str) -> SearchBundle:
         angle, detail = MOCK_ANGLES.get(
             category, (f"{category}的入门清单", "用具体操作演示入门步骤")
         )
-        facets = {"近期产品发布": 2, "技术用法": 3, "实际应用": 4}
+        intents = self.policy.category(category).intents
+        facets = {rule.label.split()[0]: index for index, rule in enumerate(intents.values(), 2)}
         facet = next((name for name in facets if name in query), None)
         sources = [
             Source(
@@ -82,7 +87,7 @@ class TavilySearch:
             timeout=self.settings.timeout_seconds,
             transport=self.transport,
         ) as client:
-            topic = "general" if kind in {"technical_docs", "limitations"} else "news"
+            topic = self.settings.source_policy.search_mode(category, kind)
             date_filter = (
                 {"time_range": "week"} if topic == "news" else {"include_published_date": True}
             )
@@ -138,15 +143,13 @@ class TavilySearch:
 class SearchService:
     def __init__(self, provider: MockSearch | TavilySearch, settings: Settings):
         self.settings = settings
-        self.tool = self._tool(provider.search)
-        self.intent_tools = {}
-        if isinstance(provider, TavilySearch):
 
-            async def reference_search(category, query):
-                return await provider.search(category, query, kind="technical_docs")
+        async def search(category, query, kind=""):
+            if isinstance(provider, TavilySearch):
+                return await provider.search(category, query, kind=kind)
+            return await provider.search(category, query)
 
-            reference = self._tool(reference_search)
-            self.intent_tools = dict.fromkeys(("technical_docs", "limitations"), reference)
+        self.tool = self._tool(search)
 
     @staticmethod
     def _tool(search) -> StructuredTool:
@@ -160,7 +163,6 @@ class SearchService:
     async def search(
         self, category: str, query: str, *, kind: str = ""
     ) -> tuple[SearchBundle, int]:
-        tool = self.intent_tools.get(kind, self.tool)
         for attempt in range(1, self.settings.max_tool_attempts + 1):
             try:
                 budget = run_budget.get()
@@ -170,7 +172,9 @@ class SearchService:
                     else nullcontext()
                 )
                 async with scope:
-                    raw = await tool.ainvoke({"category": category, "query": query})
+                    raw = await self.tool.ainvoke(
+                        {"category": category, "query": query, "kind": kind}
+                    )
                 return SearchBundle.model_validate(raw), attempt
             except httpx.HTTPStatusError as exc:
                 failure_detail = f"HTTP {exc.response.status_code}"

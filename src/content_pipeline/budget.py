@@ -88,7 +88,14 @@ class RunBudget:
         return remaining
 
     async def reserve_model(
-        self, node: str, attempt: int, input_estimate: int, maximum: int
+        self,
+        node: str,
+        attempt: int,
+        input_estimate: int,
+        maximum: int,
+        *,
+        base_input_estimate: int | None = None,
+        input_estimate_basis: str | None = None,
     ) -> ModelReservation:
         remaining_time = self.remaining_time(node, attempt - 1)
         async with within_budget(self, remaining_time, node, attempt - 1), self.capacity:
@@ -105,6 +112,8 @@ class RunBudget:
                             remaining_tokens=remaining,
                             input_estimate=input_estimate,
                             minimum_output=minimum,
+                            base_input_estimate=base_input_estimate,
+                            input_estimate_basis=input_estimate_basis,
                             required_tokens=input_estimate + minimum,
                         )
                         self.fail("budget_tokens", node, attempt - 1)

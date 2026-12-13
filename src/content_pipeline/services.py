@@ -25,7 +25,11 @@ def build_services(settings: Settings, *, backend=None, search_provider=None, sc
     if backend is None:
         backend = MockModel(scenario) if settings.llm_mode == "mock" else LiveModel(settings)
     if search_provider is None:
-        search_provider = MockSearch() if settings.search_mode == "mock" else TavilySearch(settings)
+        search_provider = (
+            MockSearch(settings.source_policy)
+            if settings.search_mode == "mock"
+            else TavilySearch(settings)
+        )
     model = ModelGateway(backend, settings)
     return PipelineServices(
         topic=TopicAgent(model, SearchService(search_provider, settings)),
@@ -38,5 +42,5 @@ def build_services(settings: Settings, *, backend=None, search_provider=None, sc
             "requested_model": getattr(backend, "name", None),
             "structured_output_method": getattr(backend, "method", None),
         },
-        session=getattr(backend, "session", nullcontext),
+        session=model.session,
     )

@@ -8,8 +8,20 @@ import unicodedata
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    ModelWrapValidatorHandler,
+    ValidationInfo,
+    computed_field,
+    field_serializer,
+    model_validator,
+)
 from typing_extensions import TypedDict
+
+from .source_policy import Kind
 
 Platform = Literal["抖音", "小红书", "Bilibili"]
 Status = Literal["running", "awaiting_human", "succeeded", "failed", "cancelled"]
@@ -43,10 +55,11 @@ class ContentRequest(Contract):
 class SearchInput(Contract):
     category: Text
     query: Text
+    kind: str = ""
 
 
 class SearchIntent(Contract):
-    kind: Literal["announcement", "technical_docs", "implementation", "coverage", "limitations"]
+    kind: Kind
     query: str = Field(min_length=4, max_length=160)
     reason: str = Field(min_length=1, max_length=160)
 
@@ -55,12 +68,16 @@ class SearchPlan(Contract):
     intents: list[SearchIntent] = Field(min_length=3, max_length=5)
 
     @model_validator(mode="after")
-    def complementary_intents(self) -> SearchPlan:
+    def complementary_intents(self, info: ValidationInfo) -> SearchPlan:
         kinds = {intent.kind for intent in self.intents}
         queries = {
             tuple(sorted(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", i.query).casefold())))
             for i in self.intents
         }
+        if (
+            allowed := (info.context or {}).get("allowed_intents")
+        ) is not None and not kinds <= set(allowed):
+            raise ValueError("检索意图超出品类配置")
         if len(kinds) != len(self.intents) or len(queries) != len(self.intents):
             raise ValueError("检索意图类型与规范化查询均须唯一")
         return self
@@ -76,6 +93,7 @@ class Source(Contract):
     is_mock: bool
     raw_characters: int | None = Field(default=None, ge=0)
     provider_score: float | None = Field(default=None, ge=0, le=1)
+    source_type: Kind | None = None
 
     @field_serializer("url")
     def serialize_url(self, value: HttpUrl) -> str:
@@ -90,6 +108,7 @@ class SearchBundle(Contract):
     searched_at: datetime = Field(default_factory=utc_now)
     sources: list[Source] = Field(min_length=1)
     news_anchor_source_ids: list[str] | None = None
+    allowed_source_types: tuple[Kind, ...] | None = None
 
     @model_validator(mode="after")
     def provenance(self) -> SearchBundle:
@@ -102,6 +121,12 @@ class SearchBundle(Contract):
             raise ValueError("新闻主引用必须来自入选来源")
         if any(item.is_mock != (self.mode == "mock") for item in self.sources):
             raise ValueError("来源的模拟标记与搜索模式不一致")
+        if self.allowed_source_types is not None and any(
+            item.source_type not in self.allowed_source_types
+            or (item.source_type == "mock") != item.is_mock
+            for item in self.sources
+        ):
+            raise ValueError("来源类型不在品类白名单内")
         return self
 
 
@@ -139,28 +164,78 @@ class Shot(Contract):
     shot_number: int = Field(ge=1)
     visual: Text
     dialogue: Text
-    duration_seconds: int = Field(ge=1, le=60)
+    duration_seconds: int = Field(ge=1)
     bgm: Text
     transition: Text
     purpose: Text
 
 
-class ScriptDraft(Contract):
-    title: Text
-    target_audience: Text
-    total_duration_seconds: int = Field(ge=15, le=300)
-    hook: Text
-    ending: Text
-    shots: list[Shot] = Field(min_length=3, max_length=30)
-    factual_source_ids: list[Text]
+class ShotSequence(Contract):
+    shots: list[Shot] = Field(min_length=1)
+
+    @computed_field
+    @property
+    def total_duration_seconds(self) -> int:
+        return sum(shot.duration_seconds for shot in self.shots)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def accept_legacy_total(cls, value, handler: ModelWrapValidatorHandler, info: ValidationInfo):
+        reported = None
+        if isinstance(value, dict) and "total_duration_seconds" in value:
+            value = dict(value)
+            reported = value.pop("total_duration_seconds")
+            if type(reported) is not int:
+                raise ValueError("总时长必须为整数")
+        draft = handler(value)
+        if reported is not None and reported != draft.total_duration_seconds:
+            raise ValueError("镜头时长之和与记录的实际总时长不一致")
+        target = (info.context or {}).get("target_duration_seconds")
+        if target is not None and target != draft.total_duration_seconds:
+            raise ValueError(f"本次生成的镜头时长合计必须为 {target} 秒")
+        return draft
 
     @model_validator(mode="after")
-    def timing_and_sequence(self) -> ScriptDraft:
-        if sum(s.duration_seconds for s in self.shots) != self.total_duration_seconds:
-            raise ValueError("镜头时长之和必须等于总时长")
+    def continuous_shot_numbers(self) -> ShotSequence:
         if [s.shot_number for s in self.shots] != list(range(1, len(self.shots) + 1)):
             raise ValueError("镜头号必须从 1 开始连续递增")
         return self
+
+
+class ScriptDraft(ShotSequence):
+    title: Text
+    target_audience: Text
+    hook: Text
+    ending: Text
+    factual_source_ids: list[Text]
+
+
+class ChapterOutline(Contract):
+    title: str = Field(min_length=1, max_length=80)
+    goal: str = Field(min_length=1, max_length=240)
+
+
+class ScriptOutline(Contract):
+    continuity: str = Field(min_length=1, max_length=360)
+    chapters: list[ChapterOutline] = Field(min_length=2)
+
+    @model_validator(mode="after")
+    def chapter_count(self, info: ValidationInfo) -> ScriptOutline:
+        count = (info.context or {}).get("chapter_count")
+        if count is not None and len(self.chapters) != count:
+            raise ValueError(f"大纲须包含 {count} 段")
+        return self
+
+
+class ScriptSegment(ShotSequence):
+    exit_context: str = Field(min_length=1, max_length=260)
+    factual_source_ids: list[Text]
+
+
+class ScriptChapter(ChapterOutline):
+    first_shot: int = Field(ge=1)
+    last_shot: int = Field(ge=1)
+    exit_context: str = Field(min_length=1, max_length=260)
 
 
 class ScriptResult(ScriptDraft):
@@ -169,6 +244,25 @@ class ScriptResult(ScriptDraft):
     created_at: datetime = Field(default_factory=utc_now)
     revision: int = Field(ge=1)
     generation_mode: Literal["mock", "real"]
+    target_duration_seconds: int | None = Field(default=None, ge=15, le=300)
+    chapters: list[ScriptChapter] = Field(default_factory=list)
+    continuity: str = ""
+
+    @model_validator(mode="after")
+    def chapter_coverage(self) -> ScriptResult:
+        if (
+            self.target_duration_seconds is not None
+            and self.target_duration_seconds != self.total_duration_seconds
+        ):
+            raise ValueError("实际总时长必须等于目标时长")
+        next_shot = 1
+        for chapter in self.chapters:
+            if chapter.first_shot != next_shot or chapter.last_shot < next_shot:
+                raise ValueError("分段镜头范围必须连续")
+            next_shot = chapter.last_shot + 1
+        if self.chapters and next_shot != len(self.shots) + 1:
+            raise ValueError("分段范围必须覆盖所有镜头")
+        return self
 
 
 class ReviewDimension(Contract):
@@ -276,7 +370,8 @@ class ErrorInfo(Contract):
 
 
 class IntentSearchResult(Contract):
-    kind: Text
+    kind: Kind
+    label: Text | None = None
     status: Literal["completed", "failed"]
     attempts: int = Field(ge=0)
     returned: int = Field(ge=0)
@@ -287,7 +382,8 @@ class RankedSource(Contract):
     title: Text
     url: HttpUrl
     published_at: str | None = None
-    source_type: Literal["official_announcement", "technical_docs", "tech_media", "other", "mock"]
+    source_type: Kind
+    source_label: Text | None = None
     intent_kinds: list[str]
     score: float
     relevance: float
@@ -315,6 +411,8 @@ class TokenBudgetBlock(Contract):
     remaining_tokens: int = Field(ge=0)
     input_estimate: int = Field(ge=0)
     minimum_output: int = Field(ge=1)
+    input_estimate_basis: str | None = None
+    base_input_estimate: int | None = Field(default=None, ge=0)
     required_tokens: int = Field(ge=1)
 
 

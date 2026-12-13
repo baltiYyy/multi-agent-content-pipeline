@@ -115,7 +115,7 @@ async def test_schema_feedback_retries_invalid_script(settings):
                 self.calls += 1
                 if self.calls == 1:
                     result = self.output(role, payload)
-                    result["total_duration_seconds"] += 1
+                    result["shots"][0]["duration_seconds"] += 1
                     return result
                 self.received_feedback = "validation_feedback" in payload
             return await super().ainvoke(role, schema, payload)

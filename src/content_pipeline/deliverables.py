@@ -155,16 +155,23 @@ def script_markdown(script: ScriptResult, status: str) -> str:
         "",
         f"状态 **{status}** · 第 {script.revision} 版",
         f"目标受众：{_md(script.target_audience)}",
-        f"总时长：{script.total_duration_seconds} 秒",
+        f"实际总时长：{script.total_duration_seconds} 秒",
+        f"目标时长：{script.target_duration_seconds} 秒"
+        if script.target_duration_seconds is not None
+        else "目标时长：未记录",
         f"事实来源 ID：{_md('、'.join(script.factual_source_ids)) or '无'}",
         "",
         f"开场：{_md(script.hook)}",
         f"结尾：{_md(script.ending)}",
         "",
     ]
+    chapters = {chapter.first_shot: chapter for chapter in script.chapters}
     for row in storyboard_rows(script):
+        if chapter := chapters.get(row["shot"]):
+            lines += [f"## {_md(chapter.title)}", "", _md(chapter.goal), ""]
+        heading = "###" if chapters else "##"
         lines += [
-            f"## 镜头 {row['shot']} · {timecode(row['start'])}–{timecode(row['end'])}"
+            f"{heading} 镜头 {row['shot']} · {timecode(row['start'])}–{timecode(row['end'])}"
             f" · {row['seconds']} 秒",
             "",
             *(

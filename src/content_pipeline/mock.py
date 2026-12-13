@@ -17,11 +17,7 @@ class MockModel:
             return {
                 "intents": [
                     {"kind": kind, "query": f"{category} {subject}", "reason": subject}
-                    for kind, subject in (
-                        ("announcement", "近期产品发布 新闻"),
-                        ("technical_docs", "技术用法 官方文档"),
-                        ("implementation", "实际应用 落地案例"),
-                    )
+                    for kind, subject in list(payload["intent_kinds"].items())[:3]
                 ]
             }
         if role == "topic":
@@ -42,9 +38,17 @@ class MockModel:
                 "core_idea": detail,
                 "source_ids": [payload["search"]["sources"][0]["source_id"]],
             }
-        if role == "script":
+        if role == "script_outline":
+            return {
+                "continuity": "使用同一桌面、对象和时间线，按步骤依次演示。",
+                "chapters": [
+                    {"title": f"第 {index + 1} 段", "goal": f"完成步骤 {index + 1} 并交代结果"}
+                    for index in range(len(payload["chapter_seconds"]))
+                ],
+            }
+        if role in {"script", "script_segment"}:
             topic = payload["topic"]
-            duration = topic["recommended_duration_seconds"]
+            duration = payload.get("duration_seconds", topic["recommended_duration_seconds"])
             category = topic["category"]
             angle = topic["core_idea"]
             count = max(3, math.ceil(duration / 10))
@@ -60,30 +64,39 @@ class MockModel:
             revised = bool(payload.get("review_feedback") or payload.get("human_feedback"))
             for index in range(count):
                 last = index == count - 1
-                line = "你会怎样应用？在评论区分享你的方法。" if last else lines[index % 5]
+                ending = last and payload.get("chapter_index") == payload.get("chapter_count")
+                line = "你会怎样应用？在评论区分享你的方法。" if ending else lines[index % 5]
                 shots.append(
                     {
                         "shot_number": index + 1,
                         "visual": (
                             f"{angle}；桌面近景演示第{index + 1}步，字幕标注操作。"
-                            if not last
+                            if not ending
                             else "镜头拉回全景，展示步骤清单并留出评论问题。"
                         ),
                         "dialogue": line,
                         "duration_seconds": base + (index < rest),
                         "bgm": "轻节奏纯音乐，使用已授权素材并压低至人声下方",
-                        "transition": "动作匹配切换" if not last else "渐隐结束",
+                        "transition": "动作匹配切换" if not ending else "渐隐结束",
                         "purpose": "建立问题"
                         if index == 0
-                        else ("引导互动" if last else "演示步骤"),
+                        else ("引导互动" if ending else "演示步骤"),
                     }
                 )
-                if revised and not last:
+                if revised and not ending:
                     shots[-1]["visual"] += "补充修改：手部特写展示操作前后状态，字幕标出本步动作。"
+            if role == "script_segment":
+                index = payload["chapter_index"]
+                if payload["previous_exit"]:
+                    shots[0]["visual"] = f"承接{payload['previous_exit']}。{shots[0]['visual']}"
+                return {
+                    "shots": shots,
+                    "exit_context": f"第 {index} 段已完成并保留操作对象",
+                    "factual_source_ids": topic["source_ids"],
+                }
             return {
                 "title": topic["title"],
                 "target_audience": topic["target_audience"],
-                "total_duration_seconds": duration,
                 "hook": lines[0],
                 "ending": shots[-1]["dialogue"],
                 "shots": shots,

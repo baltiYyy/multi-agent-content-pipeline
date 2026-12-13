@@ -6,11 +6,12 @@ from pydantic import SecretStr
 
 from content_pipeline.budget import RunBudget, run_budget
 from content_pipeline.config import Settings
-from content_pipeline.models import TopicDraft
+from content_pipeline.models import ScriptSegment, TopicDraft
 from content_pipeline.runtime import LiveModel, ModelGateway, PipelineFailure, model_calls
 
 
-async def test_deepseek_env_drives_real_structured_http_request(tmp_path):
+@pytest.mark.parametrize("role", ["topic", "script_segment"])
+async def test_deepseek_env_drives_real_structured_http_request(tmp_path, role):
     """Use the real LangChain adapter/SDK; replace only the external HTTP boundary."""
     env_file = tmp_path / ".env"
     env_file.write_text(
@@ -27,6 +28,33 @@ async def test_deepseek_env_drives_real_structured_http_request(tmp_path):
         "core_idea": "演示操作步骤",
         "source_ids": ["test-1"],
     }
+    schema, payload, context = TopicDraft, {"category": "科技"}, None
+    invalid_output, maximum = {"title": output["title"]}, 1800
+    if role == "script_segment":
+        schema, payload, context = (
+            ScriptSegment,
+            {"duration_seconds": 60},
+            {
+                "target_duration_seconds": 60,
+            },
+        )
+        output = {
+            "shots": [
+                {
+                    "shot_number": 1,
+                    "visual": "录屏",
+                    "dialogue": "演示",
+                    "duration_seconds": 60,
+                    "bgm": "无",
+                    "transition": "直切",
+                    "purpose": "示例",
+                }
+            ],
+            "exit_context": "延续同一个录屏界面",
+            "factual_source_ids": ["test-1"],
+        }
+        invalid_output = {**output, "shots": [dict(output["shots"][0], duration_seconds=59)]}
+        maximum = 3140
     requests = []
 
     def handler(request):
@@ -35,10 +63,10 @@ async def test_deepseek_env_drives_real_structured_http_request(tmp_path):
         assert request.headers["authorization"] == "Bearer fixture-only"
         body = json.loads(request.content)
         assert body["model"] == "deepseek-flash"
-        assert body["tools"][0]["function"]["name"] == "TopicDraft"
+        assert body["tools"][0]["function"]["name"] == schema.__name__
         assert body["thinking"] == {"type": "disabled"}
-        assert body["max_tokens"] == 1800
-        arguments = output if len(requests) > 1 else {"title": output["title"]}
+        assert body["max_tokens"] == maximum
+        arguments = output if len(requests) > 1 else invalid_output
         return httpx.Response(
             200,
             json={
@@ -59,7 +87,7 @@ async def test_deepseek_env_drives_real_structured_http_request(tmp_path):
                                     "id": "call-fixture",
                                     "type": "function",
                                     "function": {
-                                        "name": "TopicDraft",
+                                        "name": schema.__name__,
                                         "arguments": json.dumps(arguments),
                                     },
                                 }
@@ -78,12 +106,12 @@ async def test_deepseek_env_drives_real_structured_http_request(tmp_path):
         budget_token = run_budget.set(budget)
         try:
             result, attempts = await ModelGateway(backend, settings).generate(
-                "topic", TopicDraft, {"category": "科技"}
+                role, schema, payload, validation_context=context
             )
         finally:
             run_budget.reset(budget_token)
             model_calls.reset(token)
-    assert result.title == output["title"]
+    assert result.model_dump(include=set(output)) == output
     assert attempts == len(requests) == 2
     assert [row["outcome"] for row in entries] == ["schema_error", "ok"]
     assert [row["total_tokens"] for row in entries] == [230, 230]

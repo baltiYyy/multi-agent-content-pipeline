@@ -127,7 +127,9 @@ def load_run(data: bytes) -> dict:
         ("best_candidate", RejectedCandidate),
     ):
         if record.get(key) is not None:
-            contract.model_validate(record[key])
+            value = contract.model_validate(record[key])
+            if key == "script":
+                record[key] = value.model_dump(mode="json")
     for key, item in (
         ("reviews", ReviewResult),
         ("scripts", ScriptResult),

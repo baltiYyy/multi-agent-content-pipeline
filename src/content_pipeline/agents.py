@@ -1,6 +1,7 @@
 """Business decisions live here; routing and counters live in workflow.py."""
 
 import asyncio
+from math import ceil
 
 from .budget import BudgetExceeded
 from .config import Settings
@@ -16,8 +17,11 @@ from .models import (
     RejectedCandidate,
     ReviewAssessment,
     ReviewResult,
+    ScriptChapter,
     ScriptDraft,
+    ScriptOutline,
     ScriptResult,
+    ScriptSegment,
     SearchBundle,
     SearchPlan,
     SearchTrace,
@@ -37,6 +41,8 @@ def source_context(source: Source, *, include_passage: bool = True) -> dict:
         mode="json", exclude={"retrieved_at", "raw_characters", "provider_score"}
     )
     passage = context.pop("snippet")
+    if context.get("source_type") is None:
+        context.pop("source_type", None)
     if include_passage:
         context["excerpt"] = passage
     return context
@@ -61,10 +67,15 @@ class TopicAgent:
     async def plan(self, request: ContentRequest) -> tuple[SearchPlan, int]:
         context = request.model_dump(include={"category", "brief"})
         context["current_date_utc"] = utc_now().date().isoformat()
-        return await self.model.generate("search_plan", SearchPlan, context)
+        intents = self.search.settings.source_policy.category(request.category).intents
+        context["intent_kinds"] = {key: rule.label for key, rule in intents.items()}
+        return await self.model.generate(
+            "search_plan", SearchPlan, context, validation_context={"allowed_intents": intents}
+        )
 
     async def retrieve(self, request: ContentRequest, plan: SearchPlan):
         slots = asyncio.Semaphore(3)
+        intents = self.search.settings.source_policy.category(request.category).intents
 
         async def query(intent):
             try:
@@ -75,6 +86,7 @@ class TopicAgent:
             except (PipelineFailure, BudgetExceeded) as exc:
                 return None, IntentSearchResult(
                     kind=intent.kind,
+                    label=intents[intent.kind].label,
                     status="failed",
                     attempts=exc.error.attempts,
                     returned=0,
@@ -82,6 +94,7 @@ class TopicAgent:
                 )
             return bundle, IntentSearchResult(
                 kind=intent.kind,
+                label=intents[intent.kind].label,
                 status="completed",
                 attempts=attempts,
                 returned=len(bundle.sources),
@@ -97,6 +110,7 @@ class TopicAgent:
             ],
             request,
             top_n,
+            self.search.settings.source_policy,
         )
         return bundle, SearchTrace(
             top_n=top_n,
@@ -199,8 +213,6 @@ class ScriptAgent:
             ),
             "evidence": cited_context(topic),
         }
-        if previous is not None:
-            payload["previous_script"] = script_context(previous)
         if feedback is not None:
             payload["review_feedback"] = {
                 "issues": list(dict.fromkeys(feedback.issues)),
@@ -212,34 +224,129 @@ class ScriptAgent:
             }
         if human_feedback:
             payload["human_feedback"] = human_feedback
-        draft, attempts = await self.model.generate(
-            "script",
-            ScriptDraft,
-            payload,
-        )
+        target = topic.recommended_duration_seconds
+        chapters, continuity = [], ""
+        if target > 90:
+            draft, chapters, continuity, attempts = await self._long_script(
+                payload, target, previous
+            )
+        else:
+            if previous is not None:
+                payload["previous_script"] = script_context(previous)
+            draft, attempts = await self.model.generate(
+                "script",
+                ScriptDraft,
+                payload,
+                validation_context={"target_duration_seconds": target},
+            )
         return ScriptResult(
             **draft.model_dump(),
             run_id=topic.run_id,
             revision=revision,
             generation_mode=self.model.mode,
+            target_duration_seconds=target,
+            chapters=chapters,
+            continuity=continuity,
         ), attempts
+
+    async def _long_script(self, payload, target, previous):
+        count = ceil(target / 60)
+        base, remainder = divmod(target, count)
+        chapter_seconds = [base + (index < remainder) for index in range(count)]
+        outline_payload = {**payload, "chapter_seconds": chapter_seconds}
+        if previous is not None:
+            outline_payload["previous_outline"] = [
+                chapter.model_dump(include={"title", "goal"}) for chapter in previous.chapters
+            ]
+            if previous.continuity:
+                outline_payload["previous_continuity"] = previous.continuity
+        outline, attempts = await self.model.generate(
+            "script_outline",
+            ScriptOutline,
+            outline_payload,
+            validation_context={"chapter_count": count},
+        )
+        chapters, shots, citations = [], [], []
+        elapsed = 0
+        for index, (chapter, seconds) in enumerate(
+            zip(outline.chapters, chapter_seconds, strict=True)
+        ):
+            segment_payload = {
+                **payload,
+                "chapter_index": index + 1,
+                "chapter_count": count,
+                "chapter": chapter.model_dump(),
+                "continuity": outline.continuity,
+                "previous_exit": chapters[-1].exit_context if chapters else "",
+                "next_goal": outline.chapters[index + 1].goal if index + 1 < count else "",
+                "start_seconds": elapsed,
+                "duration_seconds": seconds,
+            }
+            if previous is not None:
+                # Match by time so scripts with a different number of shots still work.
+                in_range, cursor = [], 0
+                for shot in previous.shots:
+                    end = cursor + shot.duration_seconds
+                    if cursor < elapsed + seconds and end > elapsed:
+                        in_range.append(shot.model_dump())
+                    cursor = end
+                segment_payload["previous_shots"] = in_range
+            segment, used = await self.model.generate(
+                "script_segment",
+                ScriptSegment,
+                segment_payload,
+                validation_context={"target_duration_seconds": seconds},
+            )
+            attempts += used
+            first_shot = len(shots) + 1
+            for shot in segment.shots:
+                shots.append(shot.model_copy(update={"shot_number": len(shots) + 1}))
+            chapters.append(
+                ScriptChapter(
+                    **chapter.model_dump(),
+                    first_shot=first_shot,
+                    last_shot=len(shots),
+                    exit_context=segment.exit_context,
+                )
+            )
+            citations.extend(segment.factual_source_ids)
+            elapsed += seconds
+        topic = payload["topic"]
+        draft = ScriptDraft(
+            title=topic["title"],
+            target_audience=topic["target_audience"],
+            hook=shots[0].dialogue,
+            ending=shots[-1].dialogue,
+            shots=shots,
+            factual_source_ids=list(dict.fromkeys(citations)),
+        )
+        return draft, chapters, outline.continuity, attempts
 
 
 def check_script_rules(script: ScriptResult, topic: TopicResult, settings: Settings) -> list[str]:
     issues = []
     if script.title != topic.title or script.target_audience != topic.target_audience:
         issues.append("脚本标题或受众偏离原选题，请保留原始选题。")
-    if script.total_duration_seconds != topic.recommended_duration_seconds:
+    target = topic.recommended_duration_seconds
+    if script.total_duration_seconds != target or script.target_duration_seconds not in (
+        None,
+        target,
+    ):
         issues.append("总时长与创作需求不一致。")
     if not set(script.factual_source_ids).issubset(set(topic.source_ids)):
         issues.append("脚本引用了选题之外的来源。")
+    allowed = topic.search.allowed_source_types or settings.source_policy.allowed(
+        topic.category, is_mock=topic.search.mode == "mock"
+    )
+    for source in topic.search.sources:
+        if source.source_id not in script.factual_source_ids:
+            continue
+        kind = source.source_type or settings.source_policy.classify(
+            topic.category, str(source.url), is_mock=source.is_mock
+        )
+        if kind not in allowed:
+            issues.append(f"来源 {source.source_id} 的类型不在品类白名单中。")
     for shot in script.shots:
-        if (
-            not settings.minimum_shot_seconds
-            <= shot.duration_seconds
-            <= settings.maximum_shot_seconds
-        ):
-            issues.append(f"镜头{shot.shot_number}时长超出配置的节奏范围。")
         if len(shot.dialogue) > shot.duration_seconds * 6:
             issues.append(f"镜头{shot.shot_number}口播过密，需减少台词或调整时长。")
     return issues
@@ -292,9 +399,13 @@ class ReviewAgent:
             ("title", topic.title),
             ("target_audience", topic.target_audience),
             ("total_duration_seconds", topic.recommended_duration_seconds),
+            ("target_duration_seconds", topic.recommended_duration_seconds),
         ):
             if current_script[key] == expected:
                 del current_script[key]
+        if not script.chapters:
+            current_script.pop("chapters")
+            current_script.pop("continuity")
         for key, dialogue in (
             ("hook", script.shots[0].dialogue),
             ("ending", script.shots[-1].dialogue),
@@ -316,6 +427,7 @@ class ReviewAgent:
                 ),
                 "script": current_script,
                 "evidence": cited_context(topic),
+                "source_types": topic.search.allowed_source_types,
                 "rule_issues": rules,
                 "threshold": self.settings.review_min_score,
             },
@@ -371,8 +483,15 @@ class DistributionAgent:
                 "ending": True,
                 "factual_source_ids": True,
                 "shots": {"__all__": {"shot_number", "visual", "dialogue", "duration_seconds"}},
+                "chapters": {"__all__": {"title", "first_shot", "last_shot"}},
             }
         )
+        if script.chapters:
+            # The narration and chapter boundaries suffice for platform copy.
+            for shot in cues["shots"]:
+                shot.pop("visual")
+        else:
+            cues.pop("chapters")
         draft, attempts = await self.model.generate(
             "distribution",
             PlatformDraft,

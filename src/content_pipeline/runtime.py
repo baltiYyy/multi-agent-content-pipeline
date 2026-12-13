@@ -21,6 +21,7 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError, RateLimi
 from pydantic import BaseModel, ValidationError
 
 from .budget import BudgetExceeded, run_budget, within_budget
+from .calibration import ESTIMATOR, TokenCalibration
 from .config import Settings
 from .models import ErrorInfo
 from .prompts import PROMPTS
@@ -28,7 +29,14 @@ from .prompts import PROMPTS
 T = TypeVar("T", bound=BaseModel)
 model_calls: ContextVar[list[dict] | None] = ContextVar("model_calls", default=None)
 output_limit: ContextVar[int | None] = ContextVar("output_limit", default=None)
-_COMPLETION_LIMITS = {"search_plan": 900, "topic": 1800, "review": 2100, "distribution": 1600}
+_COMPLETION_LIMITS = {
+    "search_plan": 900,
+    "topic": 1800,
+    "review": 2100,
+    "distribution": 1600,
+    "script_outline": 1800,
+}
+_AGENT_FOR_TASK = {"search_plan": "topic", "script_outline": "script", "script_segment": "script"}
 
 
 def estimate_input(role, schema, payload):
@@ -46,6 +54,8 @@ def estimate_input(role, schema, payload):
 def completion_limit(role, payload):
     if role == "script":
         return min(12_000, 1100 + 34 * payload["topic"]["recommended_duration_seconds"])
+    if role == "script_segment":
+        return 1100 + 34 * payload["duration_seconds"]
     return _COMPLETION_LIMITS[role]
 
 
@@ -78,7 +88,9 @@ class StructuredModel(Protocol):
     @property
     def mode(self) -> str: ...
 
-    async def generate(self, role: str, schema: type[T], payload: dict) -> tuple[T, int]: ...
+    async def generate(
+        self, role: str, schema: type[T], payload: dict, *, validation_context: dict | None = None
+    ) -> tuple[T, int]: ...
 
 
 @dataclass
@@ -162,10 +174,28 @@ class ModelGateway:
     def __init__(self, backend: ModelBackend, settings: Settings):
         self.backend = backend
         self.settings = settings
+        directory = (
+            settings.token_history_dir
+            if self.mode == "real"
+            and getattr(backend, "name", None)
+            and settings.token_calibration_enabled
+            else None
+        )
+        self.history_directory = directory
+        self._calibration = ContextVar("token_calibration", default=None)
 
     @property
     def mode(self) -> str:
         return self.backend.mode
+
+    @asynccontextmanager
+    async def session(self):
+        token = self._calibration.set(TokenCalibration(self.history_directory))
+        try:
+            async with getattr(self.backend, "session", nullcontext)():
+                yield
+        finally:
+            self._calibration.reset(token)
 
     async def _attempt(self, role, schema, payload, attempt, calls, entry):
         budget = run_budget.get()
@@ -174,16 +204,27 @@ class ModelGateway:
         dispatched = False
         limit = None
         if metered:
-            estimate = estimate_input(role, schema, payload)
+            baseline = estimate_input(role, schema, payload)
+            calibration = self._calibration.get() or TokenCalibration(self.history_directory)
+            estimate = calibration.estimate(getattr(self.backend, "name", ""), role, baseline)
+            entry.update(
+                estimator_version=ESTIMATOR,
+                base_input_token_estimate=baseline,
+                input_token_estimate=estimate.tokens,
+                input_estimate_basis=estimate.basis,
+                input_estimate_factor=estimate.factor,
+                input_estimate_samples=estimate.samples,
+            )
             reservation = await budget.reserve_model(
-                role, attempt, estimate, completion_limit(role, payload)
+                role,
+                attempt,
+                estimate.tokens,
+                completion_limit(role, payload),
+                base_input_estimate=baseline,
+                input_estimate_basis=estimate.basis,
             )
             limit = reservation.output_limit
-            entry.update(
-                input_token_estimate=estimate,
-                output_token_limit=limit,
-                reserved_tokens=reservation.tokens,
-            )
+            entry.update(output_token_limit=limit, reserved_tokens=reservation.tokens)
         start = perf_counter()
         token = output_limit.set(limit)
         try:
@@ -222,12 +263,14 @@ class ModelGateway:
                     reservation, entry["total_tokens"], node=role, dispatched=dispatched
                 )
 
-    async def generate(self, role: str, schema: type[T], payload: dict) -> tuple[T, int]:
+    async def generate(
+        self, role: str, schema: type[T], payload: dict, *, validation_context: dict | None = None
+    ) -> tuple[T, int]:
         current = dict(payload)
         calls = model_calls.get()
         for attempt in range(1, self.settings.max_model_attempts + 1):
             entry = {
-                "agent": "topic" if role == "search_plan" else role,
+                "agent": _AGENT_FOR_TASK.get(role, role),
                 "task": role,
                 "attempt": attempt,
                 "platform": current.get("platform"),
@@ -245,16 +288,16 @@ class ModelGateway:
                         raise raw.parsing_error
                     raw = raw.parsed
                 if isinstance(raw, str):
-                    value = schema.model_validate_json(raw)
+                    value = schema.model_validate_json(raw, context=validation_context)
                 else:
-                    value = schema.model_validate(raw)
+                    value = schema.model_validate(raw, context=validation_context)
                 entry["outcome"] = "ok"
                 return value, attempt
             except (ValidationError, OutputParserException) as exc:
                 error_name = type(exc).__name__
                 kind, retryable = "schema", True
                 current["validation_feedback"] = (
-                    "上一输出未通过 Schema 校验，请检查必填字段、唯一性、时长合计和序号。"
+                    "上一输出未通过 Schema 校验，请检查必填字段、允许类型、章节数、时长合计和序号。"
                 )
             except (
                 APIConnectionError,

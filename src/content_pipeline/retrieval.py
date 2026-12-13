@@ -7,63 +7,10 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .evidence import evidence_terms
-from .models import ContentRequest, RankedSource, SearchBundle, SearchIntent, Source, utc_now
+from .models import ContentRequest, RankedSource, SearchBundle, SearchIntent, utc_now
+from .source_policy import SourcePolicy, default_source_policy
 
 _TRACKING = {"fbclid", "gclid", "dclid", "msclkid", "mc_cid", "mc_eid", "igshid"}
-_PUBLISHERS = (
-    "aws.amazon.com",
-    "blog.google",
-    "blogs.microsoft.com",
-    "news.microsoft.com",
-    "blogs.nvidia.com",
-    "nvidianews.nvidia.com",
-    "apple.com",
-    "openai.com",
-    "anthropic.com",
-    "deepseek.com",
-    "bostondynamics.com",
-    "github.blog",
-    "huggingface.co",
-    "developer.android.com",
-    "cloud.google.com",
-    "microsoft.com",
-    "nvidia.com",
-    "developer.apple.com",
-    "arxiv.org",
-    "ietf.org",
-    "w3.org",
-)
-_DOCS = (
-    "docs.aws.amazon.com",
-    "learn.microsoft.com",
-    "developer.apple.com",
-    "developers.google.com",
-    "developer.android.com",
-    "developer.nvidia.com",
-    "docs.github.com",
-    "api-docs.deepseek.com",
-    "platform.openai.com",
-    "docs.anthropic.com",
-)
-_MEDIA = (
-    "arstechnica.com",
-    "theverge.com",
-    "techcrunch.com",
-    "wired.com",
-    "spectrum.ieee.org",
-    "technologyreview.com",
-    "reuters.com",
-    "ithome.com",
-    "36kr.com",
-    "jiqizhixin.com",
-)
-_TYPE_POINTS = {
-    "official_announcement": 1.0,
-    "technical_docs": 0.95,
-    "tech_media": 0.78,
-    "mock": 0.5,
-    "other": 0.3,
-}
 
 
 def canonical_url(value: str) -> str:
@@ -79,25 +26,6 @@ def canonical_url(value: str) -> str:
     return urlunsplit(
         (parts.scheme.lower(), netloc, parts.path.rstrip("/") or "/", urlencode(sorted(kept)), "")
     )
-
-
-def _belongs(host: str, domains: tuple[str, ...]) -> bool:
-    return any(host == d or host.endswith("." + d) for d in domains)
-
-
-def _type(source: Source, url: str) -> str:
-    if source.is_mock:
-        return "mock"
-    parts = urlsplit(url)
-    host = parts.hostname or ""
-    if _belongs(host, _DOCS) or (
-        _belongs(host, _PUBLISHERS)
-        and re.search(r"/(?:docs|documentation|reference|what-is)(?:/|$)", parts.path)
-    ):
-        return "technical_docs"
-    if _belongs(host, _PUBLISHERS):
-        return "official_announcement"
-    return "tech_media" if _belongs(host, _MEDIA) else "other"
 
 
 def _age_days(saved: str | None, now: datetime) -> float | None:
@@ -124,14 +52,21 @@ def rank_sources(
     results: list[tuple[SearchIntent, SearchBundle]],
     request: ContentRequest,
     top_n: int,
+    policy: SourcePolicy | None = None,
 ) -> tuple[SearchBundle | None, list[RankedSource], int]:
+    policy = policy or default_source_policy()
+    category = policy.category(request.category)
     grouped = defaultdict(list)
     for intent, bundle in results:
         for source in bundle.sources:
             url = urlsplit(canonical_url(str(source.url)))
             grouped[(url.netloc.removeprefix("www."), url.path, url.query)].append((intent, source))
     now = utc_now()
-    weekly = weekly_news_requested(request.brief) and any(b.mode == "real" for _, b in results)
+    weekly = (
+        category.strict_weekly_news
+        and weekly_news_requested(request.brief)
+        and any(bundle.mode == "real" for _, bundle in results)
+    )
     request_terms = evidence_terms(f"{request.category} {request.brief}")
     scored = []
     for matches in grouped.values():
@@ -147,20 +82,21 @@ def rank_sources(
         lexical = min(1.0, (2 * title_hits + intent_hits) / 15)
         relevance = 0.6 * (provider_score or 0) + 0.4 * lexical if scores else lexical
         relevant = bool(title_hits or intent_hits or (provider_score or 0) >= 0.6)
-        source_type = _type(source, url)
+        source_type = policy.classify(request.category, url, is_mock=source.is_mock)
+        rule = policy.kinds[source_type]
+        allowed = source_type in policy.allowed(request.category, is_mock=source.is_mock)
+        relevant = relevant and allowed
         age = _age_days(source.published_at, now)
         freshness = 0.2 if age is None else (max(0.0, 1 - max(0.0, age) / 30) if age >= -1 else 0)
         quality = min(0.8, len(source.snippet) / 1000) + (0.2 if source.published_at else 0)
-        score = (
-            0.6 * relevance + 0.18 * _TYPE_POINTS[source_type] + 0.12 * freshness + 0.1 * quality
-        )
+        score = 0.6 * relevance + 0.18 * rule.weight + 0.12 * freshness + 0.1 * quality
         kinds = list(dict.fromkeys(intent.kind for intent, _ in matches))
         news_anchor = (
             relevant
             and age is not None
             and -1 <= age <= 7
-            and any(kind in {"announcement", "implementation", "coverage"} for kind in kinds)
-            and source_type != "technical_docs"
+            and any(policy.search_mode(request.category, kind) == "news" for kind in kinds)
+            and rule.news_anchor
         )
         scored.append(
             (
@@ -174,6 +110,7 @@ def rank_sources(
                     url=url,
                     published_at=source.published_at,
                     source_type=source_type,
+                    source_label=rule.label,
                     intent_kinds=kinds,
                     score=round(score, 4),
                     relevance=round(relevance, 4),
@@ -182,7 +119,7 @@ def rank_sources(
                     provider_score=provider_score,
                     reason="综合相关性、来源类型、时效及摘录完整性。"
                     if relevant
-                    else "与意图相关性不足。",
+                    else ("与意图相关性不足。" if allowed else "来源类型不在品类白名单。"),
                 ),
             )
         )
@@ -193,7 +130,15 @@ def rank_sources(
             source_id = (
                 f"{'mock' if source.is_mock else results[0][1].provider}-{len(selected) + 1}"
             )
-            selected.append(source.model_copy(update={"source_id": source_id, "url": record.url}))
+            selected.append(
+                source.model_copy(
+                    update={
+                        "source_id": source_id,
+                        "url": record.url,
+                        "source_type": record.source_type,
+                    }
+                )
+            )
             if news_anchor:
                 anchors.append(source_id)
             record = record.model_copy(
@@ -219,6 +164,7 @@ def rank_sources(
             searched_at=now,
             sources=selected,
             news_anchor_source_ids=anchors if weekly else None,
+            allowed_source_types=policy.allowed(request.category, is_mock=first.mode == "mock"),
         ),
         ranking,
         duplicates,

@@ -32,15 +32,17 @@ async def test_cross_field_validation_and_deterministic_rules(settings):
     state = await ContentPipeline(settings).run(ContentRequest(category="科技"))
     script = state["script"].model_dump()
     script["shots"][0]["duration_seconds"] += 1
-    with pytest.raises(ValidationError, match="时长之和"):
+    with pytest.raises(ValidationError, match="合计必须"):
         ScriptDraft.model_validate(
-            {k: v for k, v in script.items() if k in ScriptDraft.model_fields}
+            {k: v for k, v in script.items() if k in ScriptDraft.model_fields},
+            context={"target_duration_seconds": 60},
         )
     script = state["script"].model_dump()
     script["shots"][0]["shot_number"] = 2
     with pytest.raises(ValidationError, match="连续递增"):
         ScriptDraft.model_validate(
-            {k: v for k, v in script.items() if k in ScriptDraft.model_fields}
+            {k: v for k, v in script.items() if k in ScriptDraft.model_fields},
+            context={"target_duration_seconds": 60},
         )
     topic = state["topic"].model_dump()
     topic["source_ids"] = ["fabricated"]

@@ -1,7 +1,10 @@
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from .source_policy import SourcePolicy, default_source_policy
 
 
 class Settings(BaseSettings):
@@ -19,6 +22,9 @@ class Settings(BaseSettings):
     structured_output_method: Literal["auto", "json_schema", "function_calling"] = "auto"
     tavily_api_key: SecretStr | None = None
     tavily_include_domains: list[str] = Field(default_factory=list)
+    source_policy: SourcePolicy = Field(default_factory=default_source_policy)
+    token_history_dir: Path = Path("runs")
+    token_calibration_enabled: bool = True
     search_top_n: int = Field(default=3, ge=1, le=5)
     max_run_tokens: int = Field(default=45_000, ge=1)
     max_run_seconds: float = Field(default=180, gt=0, le=3600)
@@ -31,5 +37,3 @@ class Settings(BaseSettings):
     review_min_score: int = Field(default=3, ge=1, le=5)
     on_review_limit: Literal["human", "fail"] = "human"
     max_human_revisions: int = Field(default=1, ge=0, le=3)
-    minimum_shot_seconds: int = Field(default=2, ge=1, le=10)
-    maximum_shot_seconds: int = Field(default=20, ge=10, le=60)
