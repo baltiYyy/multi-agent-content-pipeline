@@ -11,7 +11,6 @@ from content_pipeline.workflow import ContentPipeline
     [
         {"category": " "},
         {"duration_seconds": 0},
-        {"duration_seconds": 301},
         {"platforms": []},
         {"platforms": ["抖音", "抖音"]},
         {"platforms": ["未知平台"]},
@@ -32,7 +31,7 @@ async def test_cross_field_validation_and_deterministic_rules(settings):
     state = await ContentPipeline(settings).run(ContentRequest(category="科技"))
     script = state["script"].model_dump()
     script["shots"][0]["duration_seconds"] += 1
-    with pytest.raises(ValidationError, match="合计必须"):
+    with pytest.raises(ValidationError, match="镜头合计 61 秒，目标 60 秒"):
         ScriptDraft.model_validate(
             {k: v for k, v in script.items() if k in ScriptDraft.model_fields},
             context={"target_duration_seconds": 60},

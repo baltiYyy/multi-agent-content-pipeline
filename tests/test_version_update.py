@@ -9,8 +9,13 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from content_pipeline.agents import check_script_rules
-from content_pipeline.config import Settings
-from content_pipeline.deliverables import production_files, storyboard_rows
+from content_pipeline.config import Settings, VideoDurationError
+from content_pipeline.deliverables import (
+    candidate_files,
+    production_files,
+    production_zip,
+    storyboard_rows,
+)
 from content_pipeline.mock import MockModel
 from content_pipeline.models import (
     ContentRequest,
@@ -177,7 +182,10 @@ async def test_invalid_intent_retries_before_search(settings):
     assert [call["outcome"] for call in state["execution"]["calls"][:2]] == ["schema_error", "ok"]
 
 
-@pytest.mark.parametrize("target,chapter_count", [(60, 0), (180, 3), (300, 5)])
+@pytest.mark.parametrize(
+    "target,chapter_count",
+    [(15, 0), (60, 0), (90, 0), (120, 2), (180, 3), (300, 5), (600, 10), (900, 15), (1800, 30)],
+)
 async def test_duration_and_segment_generation(target, chapter_count, settings):
     state = await ContentPipeline(settings).run(
         ContentRequest(category="旅行", duration_seconds=target)
@@ -189,12 +197,16 @@ async def test_duration_and_segment_generation(target, chapter_count, settings):
     assert [s.shot_number for s in script.shots] == list(range(1, len(script.shots) + 1))
     steps = [c["task"] for c in state["execution"]["calls"] if c["agent"] == "script"]
     assert steps == (
-        ["script_outline", *(["script_segment"] * chapter_count)] if chapter_count else ["script"]
+        (["script_outline"] * ((chapter_count + 7) // 8) + ["script_segment"] * chapter_count)
+        if chapter_count
+        else ["script"]
     )
     intervals = storyboard_rows(script)
     assert intervals[-1]["end"] == target
     assert all(a["end"] == b["start"] for a, b in zip(intervals[:-1], intervals[1:], strict=True))
     if chapter_count:
+        assert sum(chapter.planned_seconds for chapter in script.chapters) == target
+        assert len({chapter.planned_seconds for chapter in script.chapters}) > 1
         assert all(
             script.chapters[index - 1].exit_context in script.shots[chapter.first_shot - 1].visual
             for index, chapter in enumerate(script.chapters)
@@ -204,9 +216,92 @@ async def test_duration_and_segment_generation(target, chapter_count, settings):
     files = production_files(record, script)
     rows = list(csv.DictReader(StringIO(files["storyboard.csv"].decode("utf-8-sig"))))
     assert len(rows) == len(script.shots)
-    assert rows[-1]["结束时间"] == f"{target // 60:02}:00"
+    assert rows[-1]["结束时间"] == f"{target // 60:02}:{target % 60:02}"
     with ZipFile(BytesIO(files["production.xlsx"])) as workbook:
-        assert f"{target // 60:02}:00" in workbook.read("xl/sharedStrings.xml").decode()
+        assert (
+            f"{target // 60:02}:{target % 60:02}" in workbook.read("xl/sharedStrings.xml").decode()
+        )
+    if target == 1800:
+        with ZipFile(BytesIO(production_zip(files))) as bundle:
+            assert {"storyboard.csv", "production.xlsx", "materials.csv"} <= set(bundle.namelist())
+            assert (
+                len(
+                    list(csv.DictReader(StringIO(bundle.read("materials.csv").decode("utf-8-sig"))))
+                )
+                == len(rows) + 1
+            )
+
+
+async def test_duration_limit_applies_before_workflow_and_can_be_reconfigured(settings):
+    task = ContentRequest(category="教育", duration_seconds=1801, platforms=["Bilibili"])
+    with pytest.raises(VideoDurationError, match="15–1800 秒"):
+        await ContentPipeline(settings).run(task)
+    configured = settings.model_copy(update={"max_video_seconds": 2000})
+    state = await ContentPipeline(configured).run(task)
+    assert state["status"] == "succeeded"
+    assert state["script"].total_duration_seconds == 1801
+    with pytest.raises(VideoDurationError, match="15–600 秒"):
+        await ContentPipeline(settings.model_copy(update={"max_video_seconds": 600})).run(task)
+
+
+@pytest.mark.parametrize("final_status", ["succeeded", "awaiting_human"])
+async def test_superlong_review_covers_all_shots_and_revises_only_affected_chapter(
+    settings, final_status
+):
+    class WindowBackend(MockModel):
+        async def ainvoke(self, role, schema, payload):
+            output = self.output(role, payload)
+            if role == "review_long":
+                script = payload["script"]
+                if payload["review_scope"] == "global_consistency":
+                    assert "shots" not in script and len(script["chapters"]) == 15
+                    global_checks.append(script["revision"])
+                else:
+                    assert sum(shot["duration_seconds"] for shot in script["shots"]) <= 180
+                    visited.setdefault(script["revision"], []).extend(
+                        shot["shot_number"] for shot in script["shots"]
+                    )
+                    if any(shot["shot_number"] == 2 for shot in script["shots"]) and (
+                        script["revision"] == 1 or final_status == "awaiting_human"
+                    ):
+                        issue = "镜头2中的学习效果必须明确限定为演示"
+                        output["issues"] = [issue]
+                        output["critical_issues"] = [issue]
+                        output["issue_locations"] = [
+                            {"issue_number": 1, "scope": "local", "shot_numbers": [2]}
+                        ]
+                        next(d for d in output["dimensions"] if d["dimension"] == "facts_safety")[
+                            "score"
+                        ] = 2
+            if role == "distribution":
+                assert "shots" not in payload["approved_script"]
+                assert len(payload["approved_script"]["chapters"]) == 15
+            return output
+
+    visited, global_checks = {}, []
+    configured = settings.model_copy(update={"max_review_attempts": 2})
+    pipeline = ContentPipeline(configured, backend=WindowBackend())
+    state = await pipeline.run(
+        ContentRequest(category="教育", duration_seconds=900, platforms=["Bilibili"])
+    )
+    assert state["status"] == final_status and global_checks == [1, 2]
+    original, revised = state["scripts"]
+    for version in state["scripts"]:
+        assert visited[version.revision] == list(range(1, len(version.shots) + 1))
+    for old, new in zip(original.chapters[1:], revised.chapters[1:], strict=True):
+        assert (
+            original.shots[old.first_shot - 1 : old.last_shot]
+            == revised.shots[new.first_shot - 1 : new.last_shot]
+        )
+    assert sum(c["task"] == "script_segment" for c in state["execution"]["calls"]) == 16
+    assert state["reviews"][0].critical_issues
+    assert (
+        next(d.score for d in state["reviews"][0].dimensions if d.dimension == "facts_safety") == 2
+    )
+    if final_status == "awaiting_human":
+        assert state["distribution"] is None
+        record = load_run(json_data(public_state(state)).encode())
+        assert "candidate_NOT_APPROVED.md" in candidate_files(record)
 
 
 async def test_long_revision_uses_only_corresponding_shots_and_retries_bad_segment(settings):
@@ -218,6 +313,17 @@ async def test_long_revision_uses_only_corresponding_shots_and_retries_bad_segme
             self.revision_segments = []
 
         async def ainvoke(self, role, schema, payload):
+            if role == "script_segment_timing":
+                assert "previous_shots" not in payload and "evidence" not in payload
+                shot = payload["shots"][0]
+                return {
+                    "duration_updates": [
+                        {
+                            "local_index": 1,
+                            "duration_seconds": shot["duration_seconds"] + 1,
+                        }
+                    ]
+                }
             output = self.output(role, payload)
             if role == "script_segment":
                 assert "previous_script" not in payload
@@ -246,6 +352,46 @@ async def test_long_revision_uses_only_corresponding_shots_and_retries_bad_segme
         c["task"] == "script_segment" and c["outcome"] == "schema_error"
         for c in state["execution"]["calls"]
     )
+
+
+@pytest.mark.parametrize("scope,rerun", [("local", [3]), ("global", [1, 2, 3])])
+async def test_long_revision_preserves_good_chapters_and_limits_evidence(settings, scope, rerun):
+    class LocatedReview(MockModel):
+        async def ainvoke(self, role, schema, payload):
+            output = self.output(role, payload)
+            if role == "review_long" and payload["script"]["revision"] == 1:
+                output["issues"] = ["镜头15的口播需精简"]
+                output["issue_locations"] = [
+                    {"issue_number": 1, "scope": scope, "shot_numbers": [15]}
+                ]
+                output["suggestions"] = ["（可选）改善第一段画面"]
+            if role in {"script_outline", "script_segment", "review_long"}:
+                assert all(len(s["excerpt"]) <= 1600 for s in payload["evidence"])
+            if role == "script_segment":
+                assert "core_idea" not in payload["topic"]
+                assert all(len(s["excerpt"]) <= 750 for s in payload["evidence"])
+                if payload.get("review_feedback"):
+                    revised.append(payload["chapter_index"])
+                    if scope == "local":
+                        assert payload["review_feedback"] == {"issues": ["镜头15的口播需精简"]}
+            return output
+
+    revised = []
+    state = await ContentPipeline(settings, backend=LocatedReview()).run(
+        ContentRequest(category="教育", duration_seconds=180)
+    )
+    assert state["status"] == "succeeded"
+    assert revised == rerun
+    assert [r.status for r in state["reviews"]] == ["REJECT", "PASS"]
+    first, second = state["scripts"]
+    if scope == "local":
+        end = first.chapters[1].last_shot
+        assert first.shots[:end] == second.shots[:end]
+        assert first.chapters[:2] == second.chapters[:2]
+        assert first.shots[end:] != second.shots[end:]
+    assert second.total_duration_seconds == 180
+    tasks = [c["task"] for c in state["execution"]["calls"]]
+    assert tasks.count("script_outline") == (1 if scope == "local" else 2)
 
 
 async def test_shot_count_and_maximum_do_not_define_total(settings):

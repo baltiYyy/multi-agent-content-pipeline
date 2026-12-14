@@ -3,14 +3,19 @@ import json
 
 import pytest
 from langchain_core.messages import AIMessage
+from pydantic import ValidationError
 
+from content_pipeline import runtime
 from content_pipeline.budget import BudgetExceeded, RunBudget
+from content_pipeline.cli import execute, parser
+from content_pipeline.config import Settings
 from content_pipeline.deliverables import candidate_files
 from content_pipeline.mock import MockModel
 from content_pipeline.models import ContentRequest
 from content_pipeline.run_data import load_run, public_state
 from content_pipeline.runtime import ModelReply, json_data
 from content_pipeline.workflow import ContentPipeline
+from scripts.replay_run_budgets import replay
 
 
 class MeteredModel(MockModel):
@@ -30,6 +35,163 @@ class MeteredModel(MockModel):
             usage_metadata={"input_tokens": total - 50, "output_tokens": 50, "total_tokens": total},
         )
         return ModelReply(self.output(role, payload), message, None)
+
+
+@pytest.mark.parametrize(
+    "duration,tokens,seconds",
+    [
+        (15, 67_500, 210),
+        (60, 90_000, 300),
+        (61, 90_500, 302),
+        (90, 105_000, 360),
+        (91, 105_500, 362),
+        (120, 120_000, 420),
+        (180, 150_000, 540),
+        (300, 210_000, 780),
+        (600, 360_000, 1380),
+        (900, 510_000, 1980),
+        (1800, 960_000, 3780),
+    ],
+)
+def test_continuous_budget_values(settings, duration, tokens, seconds):
+    report = RunBudget(settings, duration_seconds=duration).report()
+    assert (report.max_tokens, report.max_seconds) == (tokens, seconds)
+    assert (report.recommended_tokens, report.recommended_seconds) == (tokens, seconds)
+
+
+async def test_cli_overrides_environment_but_keeps_configured_recommendation(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RUN_BUDGET_FORMULA", '{"base_tokens":20000,"base_seconds":90}')
+    monkeypatch.setenv("MAX_RUN_SECONDS", "380")
+    monkeypatch.setenv("MAX_RUN_TOKENS", "90000")
+    output = tmp_path / "long_cli.json"
+    args = parser().parse_args(
+        [
+            "run",
+            "--category",
+            "教育",
+            "--duration",
+            "180",
+            "--llm-mode",
+            "mock",
+            "--search-mode",
+            "mock",
+            "--max-run-tokens",
+            "95000",
+            "--output",
+            str(output),
+        ]
+    )
+    assert await execute(args) == 0
+    budget = load_run(output.read_bytes())["execution"]["budget"]
+    assert (budget["max_tokens"], budget["max_seconds"]) == (95_000, 380)
+    assert (budget["recommended_tokens"], budget["recommended_seconds"]) == (110_000, 450)
+
+
+def test_budget_remains_finite_and_reports_configured_video_limit(settings):
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, max_run_seconds=float("inf"))
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, run_budget_formula={"tokens_per_video_second": 0})
+    for duration in range(15, 1800):
+        first, second = map(settings.recommended_budget, (duration, duration + 1))
+        assert 0 <= second.tokens - first.tokens <= 500
+        assert 0 <= second.seconds - first.seconds <= 2
+
+
+async def test_budget_replay_distinguishes_charges_from_reservations(settings):
+    call = {
+        "task": "review",
+        "input_token_estimate": 4800,
+        "output_token_limit": 2100,
+        "total_tokens": 39767,
+    }
+    block = {
+        "node": "review",
+        "attempt": 2,
+        "input_estimate": 4987,
+        "minimum_output": 256,
+        "planned_output_limit": 2100,
+    }
+    old = await replay(
+        settings, 60, [call], block=block, historical={"max_tokens": 45_000, "max_seconds": 180}
+    )
+    new = await replay(settings, 60, [call], block=block)
+    assert old["result"] == "blocked" and old["remaining_tokens"] == 5233
+    assert old["token_block"]["required_tokens"] == 5243
+    assert new["result"] == "recorded_calls_fit" and new["remaining_tokens"] == 50233
+    assert new["next_request_reserved"] == 7087
+    assert new["reported_tokens"] == old["reported_tokens"] == 39767
+
+
+async def test_180_second_budget_allows_segments_without_extra_calls(settings, monkeypatch):
+    estimate = runtime.estimate_input
+    monkeypatch.setattr(
+        runtime,
+        "estimate_input",
+        lambda role, schema, payload: (
+            14_120 if role == "script_segment" else estimate(role, schema, payload)
+        ),
+    )
+    usage = {"search_plan": 820, "topic": 6304, "script_outline": 12967, "script_segment": 7700}
+    request = ContentRequest(category="教育", duration_seconds=180)
+    limits = settings.model_copy(update={"max_run_tokens": 45_000})
+    preview = []
+    blocked = await ContentPipeline(
+        limits, backend=MeteredModel(lambda role: usage.get(role, 4000))
+    ).run(request)
+    state = await ContentPipeline(
+        settings, backend=MeteredModel(lambda role: usage.get(role, 4000))
+    ).run(request, budget_preview=lambda report, node, held: preview.append((report, node, held)))
+
+    assert blocked["status"] == "failed"
+    assert blocked["topic"] is not None
+    assert blocked["distribution"] is None and not blocked["scripts"]
+    record = load_run(json_data(public_state(blocked)).encode())
+    partial = record["partial_script"]
+    assert partial["status"] == "INCOMPLETE" and len(partial["chapters"]) == 2
+    assert partial["total_duration_seconds"] < partial["target_duration_seconds"] == 180
+    stopped = blocked["execution"]["budget"]
+    assert stopped["token_block"]["node"] == "script_segment"
+    assert stopped["remaining_tokens"] == 9509 and stopped["reserved_tokens"] == 0
+    assert stopped["token_block"]["required_tokens"] == 14_376
+    assert stopped["token_block"]["planned_output_limit"] == runtime.completion_limit(
+        "script_segment", {"duration_seconds": state["script"].chapters[2].planned_seconds}
+    )
+    assert state["status"] == "succeeded"
+    calls = state["execution"]["calls"]
+    assert [call["task"] for call in calls][:7] == [
+        "search_plan",
+        "topic",
+        "script_outline",
+        "script_segment",
+        "script_segment",
+        "script_segment",
+        "review_long",
+    ]
+    assert len(calls) == 10
+    assert len(preview) == len(calls)
+    assert all(
+        node == call["task"] and held == call["reserved_tokens"] <= report.remaining_tokens
+        for (report, node, held), call in zip(preview, calls, strict=True)
+    )
+
+
+async def test_resume_keeps_chosen_long_budget(settings):
+    pipeline = ContentPipeline(
+        settings.model_copy(update={"max_run_seconds": 200, "max_review_attempts": 1}),
+        mock_scenario="reject_once",
+    )
+    initial = await pipeline.run(ContentRequest(category="教育", duration_seconds=180))
+    assert initial["status"] == "awaiting_human"
+    initial_limits = initial["execution"]["budget"]
+    pipeline.settings.max_run_seconds = 190
+    resumed = await pipeline.resume(initial["run_id"], {"action": "approve", "reviewer": "QA"})
+    assert resumed["status"] == "succeeded"
+    limits = resumed["execution"]["budget"]
+    assert (limits["max_tokens"], limits["max_seconds"]) == (150_000, 200)
+    assert limits["recommended_seconds"] == 540
+    assert limits["elapsed_seconds"] >= initial_limits["elapsed_seconds"]
 
 
 async def test_budget_blocked_second_review_keeps_rejected_candidate_and_new_draft(settings):

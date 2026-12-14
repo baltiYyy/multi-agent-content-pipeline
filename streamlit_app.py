@@ -7,7 +7,7 @@ from pathlib import Path
 import streamlit as st
 from pydantic import ValidationError
 
-from content_pipeline.config import Settings
+from content_pipeline.config import MAX_REVIEW_ATTEMPTS, MIN_VIDEO_SECONDS, Settings
 from content_pipeline.deliverables import (
     ASSET_COLUMNS,
     candidate_files,
@@ -28,7 +28,7 @@ from content_pipeline.run_data import (
 )
 from content_pipeline.runtime import json_data
 from content_pipeline.source_policy import default_source_policy
-from content_pipeline.workflow import ContentPipeline
+from content_pipeline.workflow import REVIEW_STOP_MESSAGES, ContentPipeline
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_TASK = ContentRequest(
@@ -48,11 +48,14 @@ LABELS = {
     "running": ("运行中", "blue"),
     "completed": ("成功", "green"),
     "succeeded": ("已完成", "green"),
-    "failed": ("失败", "red"),
+    "failed": ("执行失败", "red"),
     "budget_tokens": ("Token 预算停机", "orange"),
     "budget_time": ("时长预算停机", "orange"),
     "budget_search": ("搜索预算停机", "orange"),
     "awaiting_human": ("等待人工处理", "orange"),
+    "review_stalled": ("审核未收敛", "orange"),
+    "review_limit": ("达到审核次数上限", "orange"),
+    "human_limit": ("达到人工追加上限", "orange"),
     "cancelled": ("已取消", "gray"),
     "PASS": ("通过", "green"),
     "REJECT": ("退回修改", "orange"),
@@ -72,6 +75,8 @@ DIMENSIONS = {
 SOURCE_POLICY = default_source_policy()
 ESTIMATE_BASES = {
     "history": "历史校准",
+    "history_nearby": "邻近规模历史校准",
+    "history_long_task": "长脚本同任务历史校准",
     "conservative_default": "保守默认",
 }
 BUDGET_REASONS = {
@@ -121,6 +126,9 @@ def display_status(record):
         for error in record.get("errors", []):
             if error["kind"] in BUDGET_REASONS:
                 return error["kind"]
+        for error in record.get("errors", []):
+            if error["kind"] in REVIEW_STOP_MESSAGES or error["kind"] == "human_limit":
+                return error["kind"]
     return record["status"]
 
 
@@ -143,12 +151,24 @@ def rollback_paths(events):
             if action in {"PASS", "REJECT", "failed"} or action in BUDGET_REASONS:
                 active = None
                 rejected = action == "REJECT"
+        elif node == "human" and action == "revise" and rejected:
+            active = {"人工": "已提交改稿"}
+            paths.append(active)
+            rejected = False
     return paths
 
 
 def draw_progress(slot, events, platforms, *, state=None):
     statuses = {node.removeprefix("distribution."): action for node, action in events}
-    terminal = state in {"succeeded", "awaiting_human", "failed", "cancelled", *BUDGET_REASONS}
+    terminal = state in {
+        "succeeded",
+        "awaiting_human",
+        "failed",
+        "cancelled",
+        "human_limit",
+        *BUDGET_REASONS,
+        *REVIEW_STOP_MESSAGES,
+    }
     empty_state = "unrecorded" if terminal else "waiting"
     if terminal:
         statuses = {
@@ -218,13 +238,31 @@ def read_record(data):
 
 
 def sidebar_controls():
+    try:
+        defaults = Settings(_env_file=ROOT / ".env")
+    except (ValidationError, ValueError):
+        defaults = None
     with st.sidebar:
         st.subheader("创作任务")
-        with st.form("create"):
+        with st.container(border=True):
             category = st.text_input("内容品类", DEFAULT_TASK.category)
             brief = st.text_area("创作需求 Brief", DEFAULT_TASK.brief, height=88)
             audience = st.text_input("目标受众", DEFAULT_TASK.audience)
-            duration = st.number_input("视频时长（秒）", 15, 300, DEFAULT_TASK.duration_seconds)
+            maximum = defaults.max_video_seconds if defaults else None
+            duration = st.number_input(
+                "视频时长（秒）",
+                min_value=MIN_VIDEO_SECONDS,
+                max_value=maximum,
+                value=min(DEFAULT_TASK.duration_seconds, maximum)
+                if maximum
+                else DEFAULT_TASK.duration_seconds,
+            )
+            if defaults is not None:
+                recommendation = defaults.recommended_budget(duration)
+                st.caption(
+                    f"自动推荐预算 · {recommendation.tokens:,} Token / "
+                    f"{recommendation.seconds:g} 秒"
+                )
             platforms = st.multiselect("分发平台", DEFAULT_TASK.platforms, DEFAULT_TASK.platforms)
             model_col, search_col = st.columns(2, gap="small")
             llm = model_col.selectbox("LLM 模式", ["Mock", "Real"])
@@ -235,15 +273,15 @@ def sidebar_controls():
                     min_value=1,
                     step=1000,
                     value=None,
-                    placeholder="45,000（默认）",
-                    help="留空使用 MAX_RUN_TOKENS 配置，未配置时为 45,000。",
+                    placeholder="自动",
+                    help="留空时先使用 MAX_RUN_TOKENS 配置，否则按视频时长推荐。",
                 )
                 max_seconds = st.number_input(
                     "Run 时长上限（秒）",
                     min_value=0.1,
-                    max_value=3600.0,
                     value=None,
-                    placeholder="180（默认）",
+                    placeholder="自动",
+                    help="留空时先使用 MAX_RUN_SECONDS 配置，否则按视频时长推荐。",
                 )
                 max_searches = st.number_input(
                     "Run 搜索次数上限",
@@ -252,6 +290,26 @@ def sidebar_controls():
                     value=None,
                     placeholder="8（默认）",
                 )
+                max_reviews = st.number_input(
+                    "自动审核次数上限",
+                    min_value=1,
+                    max_value=MAX_REVIEW_ATTEMPTS,
+                    value=None,
+                    placeholder="自动",
+                    help="留空时先使用 MAX_REVIEW_ATTEMPTS 配置，否则按视频时长推荐。",
+                )
+                if defaults is not None:
+                    limits = defaults.effective_budget(
+                        recommendation,
+                        tokens=max_tokens,
+                        seconds=max_seconds,
+                        review_attempts=max_reviews,
+                    )
+                    st.caption(
+                        f"每轮推荐 {recommendation.review_attempts} 次 · "
+                        f"本次采用 {limits.review_attempts} 次"
+                    )
+                review_slot = st.empty()
             with st.expander("Mock 审核演示"):
                 scenario = st.selectbox(
                     "审核场景",
@@ -262,7 +320,9 @@ def sidebar_controls():
                         "always_reject": "退回至人工审核",
                     }.get,
                 )
-            submitted = st.form_submit_button("开始生产", type="primary", width="stretch")
+            if defaults is not None:
+                st.caption(f"本次上限 · {limits.tokens:,} Token / {limits.seconds:g} 秒")
+            submitted = st.button("开始生产", type="primary", width="stretch")
         st.divider()
         st.subheader("运行记录")
         demos = {
@@ -305,6 +365,7 @@ def sidebar_controls():
                         "max_run_tokens": max_tokens,
                         "max_run_seconds": max_seconds,
                         "max_search_calls": max_searches,
+                        "max_review_attempts": max_reviews,
                     }.items()
                     if value is not None
                 },
@@ -317,30 +378,67 @@ def sidebar_controls():
         except ValueError:
             st.error("真实服务配置无效。请检查 .env 中所选服务的 API Key 与模型设置。")
         else:
-            return pipeline, request
-    return None
+            return (pipeline, request), review_slot
+    return None, review_slot
 
 
-def execute(slot, pipeline, *, request=None, pending=None, decision=None):
+def execute(slot, review_slot, pipeline, *, request=None, pending=None, decision=None):
     events = saved_events(pending) if pending else []
     platforms = pending["request"]["platforms"] if pending else request.platforms
+    if pending:
+        review_cap = pending["execution"]["budget"]["max_review_attempts"]
+        reviews_used = 0 if decision.action == "revise" else pending["review_in_cycle"]
+    else:
+        settings = pipeline.settings
+        review_cap = settings.effective_budget(
+            settings.recommended_budget(request.duration_seconds)
+        ).review_attempts
+        reviews_used = 0
     draw_progress(slot, events, platforms, state="running")
+    budget_slot = st.empty()
 
     def notify(node, action):
+        nonlocal reviews_used
         if node in STAGES or node in platforms or node == "distribute":
             events.append((node, action))
             draw_progress(slot, events, platforms, state="running")
+        if node == "review":
+            if action in {"PASS", "REJECT", *REVIEW_STOP_MESSAGES}:
+                reviews_used += 1
+            label = LABELS.get(action, LABELS["failed"])[0]
+            if action == "running":
+                label = f"正在执行本轮第 {reviews_used + 1} 次审核"
+            review_slot.caption(
+                f"{label} · 已完成 {reviews_used} / {review_cap} 次 · "
+                f"剩余 {max(0, review_cap - reviews_used)} 次"
+            )
+        if node == "script" and action == "running":
+            revision = (
+                "正在根据审核意见修订" if any(n == "review" for n, _ in events) else "正在编写首稿"
+            )
+            review_slot.caption(f"当前修订状态 · {revision}")
+
+    def preview(budget, node, reserved):
+        budget_slot.caption(
+            f"已报告 {metric_value(budget.reported_tokens)} / {budget.max_tokens:,} Token · "
+            f"请求前可用 {metric_value(budget.remaining_tokens)} Token · "
+            f"下一次调用（{node}）估算预留 {reserved:,} Token"
+        )
 
     try:
         if pending:
-            state = asyncio.run(pipeline.resume(pending["run_id"], decision, notify=notify))
+            state = asyncio.run(
+                pipeline.resume(pending["run_id"], decision, notify=notify, budget_preview=preview)
+            )
         else:
-            state = asyncio.run(pipeline.run(request, notify=notify))
+            state = asyncio.run(pipeline.run(request, notify=notify, budget_preview=preview))
     except Exception as exc:
         # Show a safe failure even if an SDK exception contains a response or credentials.
         draw_progress(slot, events, platforms, state="failed")
         st.error(f"运行中断（{type(exc).__name__}）。请检查本地运行环境后重试。")
         return
+    finally:
+        budget_slot.empty()
     record = json.loads(json_data(public_state(state)))
     st.session_state.record = record
     if state["status"] == "awaiting_human":
@@ -351,10 +449,19 @@ def execute(slot, pipeline, *, request=None, pending=None, decision=None):
         st.session_state.pop("pending_pipeline", None)
 
 
-def human_review(record, slot):
+def human_review(record, slot, review_slot):
     if record["status"] != "awaiting_human":
         return
-    st.warning("自动审核已达到次数上限，等待人工处理。最近一次意见见下方「审核」页。")
+    stop = record.get("review_stop_reason") or "review_limit"
+    st.warning(f"等待人工处理 · {LABELS[stop][0]}。{REVIEW_STOP_MESSAGES[stop]}")
+    if detail := (record.get("interrupts") or [{}])[-1]:
+        if "max_human_revisions" in detail:
+            st.caption(
+                f"自动审核累计 {detail['review_count']} 次；本轮 "
+                f"{detail['review_in_cycle']} / {detail['max_review_attempts']} 次。"
+                f"人工追加修改 {detail['human_revisions']} / {detail['max_human_revisions']} 轮。"
+                "提交「修改后重新审核」会开始新一轮自动审核。"
+            )
     if latest := (record.get("reviews") or [None])[-1]:
         for issue in latest["issues"]:
             st.text(f"• {issue}")
@@ -374,7 +481,13 @@ def human_review(record, slot):
         except ValidationError:
             st.error("请填写审核人。选择修改时还需填写审核意见。")
             return
-        execute(slot, st.session_state.pending_pipeline, pending=pending, decision=decision)
+        execute(
+            slot,
+            review_slot,
+            st.session_state.pending_pipeline,
+            pending=pending,
+            decision=decision,
+        )
         if st.session_state.record is not record:
             st.rerun()
 
@@ -476,6 +589,19 @@ def show_search_trace(record):
 
 
 def show_script(record):
+    if partial := record.get("partial_script"):
+        st.warning(
+            f"第 {partial['revision']} 版只完成 {len(partial['chapters'])} 章，"
+            f"合计 {partial['total_duration_seconds']} / {partial['target_duration_seconds']} 秒。"
+            "此稿未完成审核。"
+        )
+        st.download_button(
+            "下载未完成分镜 JSON",
+            json_data(partial),
+            file_name=f"storyboard_v{partial['revision']}_INCOMPLETE.json",
+            mime="application/json",
+            on_click="ignore",
+        )
     current = record.get("script")
     if not current:
         st.info("当前运行尚无分镜。")
@@ -498,55 +624,73 @@ def show_script(record):
         (shot, f"{timecode(row['start'])}–{timecode(row['end'])}")
         for shot, row in zip(script["shots"], segments, strict=True)
     ]
-    rows = "".join(
-        f'<tr><th scope="row">{shot["shot_number"]:02}</th><td>{interval}</td>'
-        f"<td>{shot['duration_seconds']} 秒</td><td>{escape(shot['purpose'])}</td></tr>"
-        for shot, interval in timeline
-    )
     duration = f"{len(timeline)} 个镜头 · {script_model.total_duration_seconds} 秒"
     target = script_model.target_duration_seconds or record["request"]["duration_seconds"]
     actual = segments[-1]["end"]
+    chapters = script_model.chapters
+    chapter_rows = []
+    for index, chapter in enumerate(chapters, 1):
+        start = segments[chapter.first_shot - 1]["start"]
+        end = segments[chapter.last_shot - 1]["end"]
+        chapter_rows.append(
+            {
+                "章节": f"{index}. {chapter.title}",
+                "起止时间": f"{timecode(start)}–{timecode(end)}",
+                "规划秒数": chapter.planned_seconds or end - start,
+                "目标": chapter.goal,
+                "镜头范围": f"{chapter.first_shot}–{chapter.last_shot}",
+            }
+        )
+    proportions = (
+        [
+            (str(index), sum(row["seconds"] for row in segments[c.first_shot - 1 : c.last_shot]))
+            for index, c in enumerate(chapters, 1)
+        ]
+        if chapters
+        else [(str(row["shot"]), row["seconds"]) for row in segments]
+    )
     bars = "".join(
-        f'<li style="flex: {row["seconds"]} 1 0" title="镜头 {row["shot"]} · '
-        f"{timecode(row['start'])}–{timecode(row['end'])} · {row['seconds']} 秒"
-        f'">{row["shot"]}</li>'
-        for row in segments
+        f'<li style="flex: {seconds} 1 0" title="第 {label} 项 · {seconds} 秒">{label}</li>'
+        for label, seconds in proportions
     )
     match = "符合目标时长" if actual == target else "与目标时长不一致"
     match_color = "green" if actual == target else "orange"
+    timeline_label = "按时长比例排列的章节" if chapters else "按时长比例排列的镜头"
     st.html(
         '<section class="pipeline-card">'
         '<div class="pipeline-section-heading"><h3>镜头概览</h3>'
         f"{pill(duration, 'blue')}"
         '</div><div class="pipeline-grid script-intro">'
         f"{field('开场', script['hook'])}{field('结尾', script['ending'])}</div>"
-        f'<ol class="pipeline-duration-bar" aria-label="按时长比例排列的镜头">{bars}</ol>'
+        f'<ol class="pipeline-duration-bar" aria-label="{timeline_label}">{bars}</ol>'
         f'<p class="pipeline-muted">合计 {actual} 秒 · 目标 {target} 秒 '
-        f"{pill(match, match_color)}</p>"
+        f"{pill(match, match_color)}</p></section>"
+    )
+    selected_shots = timeline
+    if chapters:
+        with st.expander(f"分段大纲 · {len(chapters)} 段"):
+            st.text(script_model.continuity)
+            st.dataframe(chapter_rows, hide_index=True, width="stretch")
+        chapter_index = st.selectbox(
+            "查看章节",
+            range(len(chapters)),
+            format_func=lambda index: chapter_rows[index]["章节"],
+            key=f"chapter_{record['run_id']}_{revision}",
+        )
+        chapter = chapters[chapter_index]
+        selected_shots = timeline[chapter.first_shot - 1 : chapter.last_shot]
+    rows = "".join(
+        f'<tr><th scope="row">{shot["shot_number"]:02}</th><td>{interval}</td>'
+        f"<td>{shot['duration_seconds']} 秒</td><td>{escape(shot['purpose'])}</td></tr>"
+        for shot, interval in selected_shots
+    )
+    st.html(
         '<table class="pipeline-table" aria-label="镜头概览">'
         '<thead><tr><th scope="col">镜头</th><th scope="col">时间轴</th>'
         '<th scope="col">时长</th><th scope="col">镜头目的</th></tr></thead>'
-        f"<tbody>{rows}</tbody></table></section>"
+        f"<tbody>{rows}</tbody></table>"
     )
-    if script_model.chapters:
-        with st.expander(f"分段大纲 · {len(script_model.chapters)} 段"):
-            st.text(script_model.continuity)
-            st.dataframe(
-                [
-                    {
-                        "章节": chapter.title,
-                        "时间": (
-                            f"{timecode(segments[chapter.first_shot - 1]['start'])}–"
-                            f"{timecode(segments[chapter.last_shot - 1]['end'])}"
-                        ),
-                        "目标": chapter.goal,
-                    }
-                    for chapter in script_model.chapters
-                ],
-                hide_index=True,
-                width="stretch",
-            )
-    for index, (shot, interval) in enumerate(timeline):
+    for index, (shot, interval) in enumerate(selected_shots):
         label = f"镜头 {shot['shot_number']:02} · {interval} · {shot['duration_seconds']} 秒"
         with st.expander(label, expanded=index == 0):
             st.html(
@@ -703,6 +847,12 @@ def show_metrics(record):
     if budget := execution.get("budget"):
         with st.container(border=True):
             st.subheader("Run 资源预算")
+            recommended_tokens = budget.get("recommended_tokens")
+            recommended_seconds = budget.get("recommended_seconds")
+            if recommended_tokens is not None and recommended_seconds is not None:
+                st.caption(
+                    f"本次自动推荐 · {recommended_tokens:,} Token / {recommended_seconds:g} 秒"
+                )
             st.write(
                 f"Token {metric_value(budget.get('reported_tokens'))} / {budget['max_tokens']:,} · "
                 f"执行时长 {seconds_label(budget['elapsed_seconds'])} "
@@ -712,6 +862,7 @@ def show_metrics(record):
                 f"搜索 {budget['search_calls']} / {budget['max_search_calls']} 次 · "
                 f"每轮自动审核上限 {budget['max_review_attempts']} 次"
             )
+            show_review_resources(record)
             held = budget.get("unreported_reserved_tokens", 0)
             active = budget.get("reserved_tokens")
             available = budget.get("remaining_tokens")
@@ -739,6 +890,11 @@ def show_metrics(record):
                     f"{block['required_tokens']:,} Token，"
                     f"当时可用 {block['remaining_tokens']:,} Token。"
                 )
+                if planned_output := block.get("planned_output_limit"):
+                    st.caption(
+                        f"下一次调用的估算预留 "
+                        f"{block['input_estimate'] + planned_output:,} Token（按计划输出上限）"
+                    )
     topic = record.get("topic") or {}
     models = sorted({call["model"] for call in calls if isinstance(call.get("model"), str)})
     requested = execution.get("requested_model")
@@ -818,6 +974,7 @@ def show_metrics(record):
                         "耗时": seconds_label(call.get("elapsed_seconds")),
                         "结果": call.get("outcome") or "未记录",
                         "请求预留": metric_value(recorded_reservation(call)),
+                        "推理 Token": metric_value(call.get("reasoning_tokens")),
                         "基础估算": metric_value(call.get("base_input_token_estimate")),
                         "预留输入": metric_value(call.get("input_token_estimate")),
                         "估算依据": ESTIMATE_BASES.get(call.get("input_estimate_basis"), "未记录"),
@@ -874,8 +1031,32 @@ def show_results(record):
         if record.get("best_candidate"):
             st.info("可下载最佳未通过稿及关联审核意见，交由人工处理。")
     for error in record.get("errors", []):
-        if error["kind"] not in BUDGET_REASONS:
+        if error["kind"] in REVIEW_STOP_MESSAGES:
+            st.warning(f"{LABELS[error['kind']][0]} · {error['message']}")
+        elif error["kind"] not in BUDGET_REASONS:
             st.error(f"{error['node']} · {error['message']}（{error['attempts']} 次）")
+        if error["kind"] == "schema":
+            failed = [
+                call
+                for call in execution_calls(record)
+                if call.get("task") == error["node"] and call.get("outcome") == "schema_error"
+            ][-error["attempts"] :]
+            rows = [
+                {
+                    "尝试": call.get("attempt"),
+                    "章节": call.get("chapter_index") or "—",
+                    "失败字段": item.get("field") or "对象级",
+                    "校验原因": item.get("reason") or f"{item.get('type')}（原记录无细节）",
+                }
+                for call in failed
+                for item in call.get("validation_errors", [])
+            ]
+            if rows:
+                st.dataframe(rows, hide_index=True, width="stretch")
+            versions = "、".join(f"V{script['revision']}" for script in record.get("scripts", []))
+            st.caption(f"已完成脚本版本 · {versions or '暂无'}")
+            if record.get("best_candidate"):
+                st.info("最佳未通过候选稿和审核意见可在「审核」页下载。")
     tabs = st.tabs(
         ["选题", "分镜", "审核", "分发", "协作 Memory", "运行指标"],
         default="运行指标" if not record.get("topic") else "选题",
@@ -936,6 +1117,50 @@ def show_memory(record):
                     st.text(record["human_decisions"][index]["feedback"])
 
 
+def show_review_resources(record):
+    budget = (record.get("execution") or {}).get("budget") or {}
+    limit = budget.get("max_review_attempts")
+    used = record.get("review_in_cycle")
+    remaining = max(0, limit - used) if limit is not None and used is not None else None
+    st.caption(
+        f"当前审核轮已用 {metric_value(used)} / {metric_value(limit)} 次 · "
+        f"剩余 {metric_value(remaining, ' 次')} · "
+        f"累计 {metric_value(record.get('review_attempts'), ' 次')}"
+    )
+    latest = (record.get("reviews") or [None])[-1]
+    review_label = "未记录"
+    if latest:
+        verdict = "审核通过" if latest["status"] == "PASS" else "审核退回"
+        review_label = f"第 {latest['attempt']} 次 · {verdict}"
+    versions = record.get("scripts")
+    completed = max(0, len(versions) - 1) if versions is not None else None
+    revision = f"最近完成 V{versions[-1]['revision']}" if versions else "未记录"
+    if (tasks := record.get("revision_tasks")) and tasks[-1].get("result_revision") is None:
+        revision += " · 有修订尚未完成"
+    st.caption(f"最近审核 {review_label} · 修订状态 {revision}")
+    calls = execution_calls(record)
+    schema_retries = (
+        sum(call.get("retry_kind") == "schema" for call in calls)
+        if calls and all("retry_kind" in call for call in calls)
+        else None
+    )
+    st.caption(
+        f"已完成内容修订 {metric_value(completed, ' 次')} · "
+        f"结构化输出重试 {metric_value(schema_retries, ' 次')} · "
+        f"人工追加修改 {metric_value(record.get('human_revisions'), ' 轮')}"
+    )
+    status = display_status(record)
+    if status in BUDGET_REASONS:
+        st.caption(f"停止原因 · {LABELS[status][0]}")
+    elif status == "awaiting_human" or status in REVIEW_STOP_MESSAGES:
+        reason = record.get("review_stop_reason") or (
+            status if status in REVIEW_STOP_MESSAGES else "review_limit"
+        )
+        st.caption(f"自动审核停止 · {LABELS[reason][0]}")
+    elif status in {"failed", "human_limit", "cancelled"}:
+        st.caption(f"运行结束 · {LABELS[status][0]}")
+
+
 def main():
     st.set_page_config(page_title="内容生产控制台", layout="wide")
     st.html(ROOT / ".streamlit" / "ui.css")
@@ -943,22 +1168,24 @@ def main():
         '<header class="pipeline-header"><h1>内容生产控制台</h1>'
         "<p>Multi-Agent Content Production Pipeline</p></header>"
     )
-    launch = sidebar_controls()
+    launch, review_slot = sidebar_controls()
     progress = st.empty()
     record = st.session_state.get("record")
     if launch:
         pipeline, request = launch
         st.session_state.pop("record", None)
-        execute(progress, pipeline, request=request)
+        execute(progress, review_slot, pipeline, request=request)
         record = st.session_state.get("record")
     if record:
+        with review_slot.container():
+            show_review_resources(record)
         draw_progress(
             progress,
             saved_events(record),
             record["request"]["platforms"],
             state=display_status(record),
         )
-        human_review(record, progress)
+        human_review(record, progress, review_slot)
         show_results(record)
     elif not launch:
         draw_progress(progress, [], DEFAULT_TASK.platforms)

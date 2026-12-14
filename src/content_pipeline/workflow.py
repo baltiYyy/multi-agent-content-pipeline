@@ -12,7 +12,7 @@ from langgraph.types import Command, interrupt
 from pydantic import ValidationError
 
 from .agents import best_rejected_candidate, check_script_rules
-from .budget import BudgetExceeded, RunBudget, run_budget
+from .budget import BudgetExceeded, BudgetPreview, RunBudget, run_budget
 from .config import Settings
 from .models import (
     ContentRequest,
@@ -20,10 +20,12 @@ from .models import (
     ErrorInfo,
     HumanDecision,
     HumanRecord,
+    PartialScript,
     PipelineState,
     PlatformPlan,
     RejectedCandidate,
     ReviewResult,
+    ReviewStop,
     RevisionTask,
     ScriptResult,
     SearchBundle,
@@ -33,11 +35,16 @@ from .models import (
     TraceEvent,
     utc_now,
 )
+from .review_convergence import review_stalled
 from .runtime import PipelineFailure, model_calls
 from .services import PipelineServices, build_services
 
 PLATFORM_NODES = {"douyin": "抖音", "xiaohongshu": "小红书", "bilibili": "Bilibili"}
 Progress = Callable[[str, str], None]
+REVIEW_STOP_MESSAGES = {
+    "review_limit": "已达到本轮自动审核次数上限。",
+    "review_stalled": "连续两次审核的严重问题实质相同，未检测到改善。",
+}
 
 
 def report_progress(event: dict, notify: Progress) -> None:
@@ -60,7 +67,7 @@ def report_progress(event: dict, notify: Progress) -> None:
         notify(node, events[-1].action)
 
 
-def initial_state(request: ContentRequest, run_id: str | None = None) -> PipelineState:
+def initial_state(request: ContentRequest, run_id: str | None, review_limit: int) -> PipelineState:
     return {
         "schema_version": "1.0",
         "run_id": run_id or str(uuid4()),
@@ -73,9 +80,12 @@ def initial_state(request: ContentRequest, run_id: str | None = None) -> Pipelin
         "topic": None,
         "script": None,
         "scripts": [],
+        "partial_script": None,
         "reviews": [],
         "review_attempts": 0,
         "review_in_cycle": 0,
+        "review_limit": review_limit,
+        "review_stop_reason": None,
         "human_revisions": 0,
         "revision_tasks": [],
         "best_candidate": None,
@@ -93,7 +103,7 @@ def route_after_review(state: PipelineState, settings: Settings) -> str:
         return "finish"
     if state["reviews"][-1].status == "PASS":
         return "distribute"
-    if state["review_in_cycle"] < settings.max_review_attempts:
+    if not state["review_stop_reason"]:
         return "script"
     return "prepare_human" if settings.on_review_limit == "human" else "limit_failed"
 
@@ -124,6 +134,7 @@ class ContentPipeline:
                 SearchBundle,
                 SearchTrace,
                 ScriptResult,
+                PartialScript,
                 ReviewResult,
                 RevisionTask,
                 RejectedCandidate,
@@ -200,6 +211,12 @@ class ContentPipeline:
             return self._failure("topic", exc)
 
     async def _script(self, state):
+        partial = None
+
+        def remember_chapters(draft: PartialScript):
+            nonlocal partial
+            partial = draft
+
         try:
             tasks = state["revision_tasks"]
             task = tasks[-1] if tasks and tasks[-1].result_revision is None else None
@@ -216,11 +233,13 @@ class ContentPipeline:
                 previous=previous,
                 feedback=feedback,
                 human_feedback=human_feedback,
+                on_chapter=remember_chapters,
             )
             if task is not None:
                 tasks = [*tasks[:-1], task.model_copy(update={"result_revision": script.revision})]
             return {
                 "script": script,
+                "partial_script": None,
                 "scripts": state["scripts"] + [script],
                 "revision_tasks": tasks,
                 "events": [
@@ -233,7 +252,7 @@ class ContentPipeline:
                 ],
             }
         except (PipelineFailure, BudgetExceeded, ValidationError) as exc:
-            return self._failure("script", exc)
+            return {**self._failure("script", exc), "partial_script": partial}
 
     async def _review(self, state):
         try:
@@ -244,8 +263,17 @@ class ContentPipeline:
                 state["review_attempts"] + 1,
             )
             cycle = state["review_in_cycle"] + 1
+            stop: ReviewStop | None = None
             tasks = state["revision_tasks"]
-            if review.status == "REJECT" and cycle < self.settings.max_review_attempts:
+            budget_failure = self._budget_failure(state, "review")
+            if review.status == "REJECT" and not budget_failure:
+                if cycle >= state["review_limit"]:
+                    stop = "review_limit"
+                elif cycle >= 2 and review_stalled(
+                    state["reviews"][-1], state["scripts"][-2], review, state["script"]
+                ):
+                    stop = "review_stalled"
+            if review.status == "REJECT" and not stop and not budget_failure:
                 tasks = [
                     *tasks,
                     RevisionTask(
@@ -255,7 +283,27 @@ class ContentPipeline:
                     ),
                 ]
             reviews = state["reviews"] + [review]
+            events = [
+                TraceEvent(
+                    node="review",
+                    action=review.status,
+                    attempts=attempts,
+                    detail=f"attempt={review.attempt}",
+                )
+            ]
+            if stop:
+                events.append(
+                    TraceEvent(
+                        node="review",
+                        action=stop,
+                        attempts=cycle,
+                        detail=REVIEW_STOP_MESSAGES[stop],
+                    )
+                )
+            if budget_failure:
+                events.extend(budget_failure["events"])
             return {
+                **(budget_failure or {}),
                 "reviews": reviews,
                 "best_candidate": (
                     best_rejected_candidate(
@@ -267,14 +315,8 @@ class ContentPipeline:
                 "revision_tasks": tasks,
                 "review_attempts": review.attempt,
                 "review_in_cycle": cycle,
-                "events": [
-                    TraceEvent(
-                        node="review",
-                        action=review.status,
-                        attempts=attempts,
-                        detail=f"attempt={review.attempt}",
-                    )
-                ],
+                "review_stop_reason": stop,
+                "events": events,
             }
         except (PipelineFailure, BudgetExceeded, ValidationError) as exc:
             return self._failure("review", exc)
@@ -286,7 +328,9 @@ class ContentPipeline:
             "status": "awaiting_human",
             "events": [
                 TraceEvent(
-                    node="human", action="waiting", detail="自动审核达到上限，等待人工决策。"
+                    node="human",
+                    action="waiting",
+                    detail=REVIEW_STOP_MESSAGES[state["review_stop_reason"]],
                 )
             ],
         }
@@ -296,7 +340,13 @@ class ContentPipeline:
         raw = interrupt(
             {
                 "run_id": state["run_id"],
-                "reason": "自动审核达到配置上限",
+                "reason": REVIEW_STOP_MESSAGES[state["review_stop_reason"]],
+                "reason_code": state["review_stop_reason"],
+                "review_count": state["review_attempts"],
+                "review_in_cycle": state["review_in_cycle"],
+                "max_review_attempts": state["review_limit"],
+                "human_revisions": state["human_revisions"],
+                "max_human_revisions": self.settings.max_human_revisions,
                 "script": state["script"].model_dump(mode="json"),
                 "review_history": [r.model_dump(mode="json") for r in state["reviews"]],
                 "allowed_actions": ["approve", "revise", "abort"],
@@ -359,19 +409,21 @@ class ContentPipeline:
             ],
             "human_revisions": state["human_revisions"] + 1,
             "review_in_cycle": 0,
+            "review_stop_reason": None,
         }
 
     def _limit_failed(self, state):
         if failure := self._budget_failure(state):
             return failure
+        reason = state["review_stop_reason"]
         return {
             "status": "failed",
             "errors": [
                 ErrorInfo(
                     node="review",
-                    kind="review_limit",
-                    attempts=state["review_attempts"],
-                    message="自动审核达到最大次数，按配置终止。",
+                    kind=reason,
+                    attempts=state["review_in_cycle"],
+                    message=REVIEW_STOP_MESSAGES[reason],
                 )
             ],
         }
@@ -402,13 +454,13 @@ class ContentPipeline:
             ]
             return {"errors": failure["errors"], "events": failure["events"]}
 
-    def _budget_failure(self, state):
+    def _budget_failure(self, state, node="run"):
         budget = run_budget.get()
         if budget is not None and not state["errors"]:
             try:
-                budget.remaining_time("run")
+                budget.remaining_time(node)
             except BudgetExceeded as exc:
-                return self._failure("run", exc)
+                return self._failure(node, exc)
         return None
 
     def _finish(self, state):
@@ -484,18 +536,25 @@ class ContentPipeline:
         graph.add_edge("finish", END)
         return graph
 
-    def _config(self, run_id):
+    def _config(self, run_id, review_limit):
         # Enough steps for every explicitly bounded human and automatic revision cycle.
         return {
             "configurable": {"thread_id": run_id},
             "recursion_limit": (
-                20
-                + (self.settings.max_human_revisions + 1)
-                * (self.settings.max_review_attempts * 2 + 4)
+                20 + (self.settings.max_human_revisions + 1) * (review_limit * 2 + 4)
             ),
         }
 
-    async def _execute(self, value, config, *, previous: dict | None, notify: Progress | None):
+    async def _execute(
+        self,
+        value,
+        config,
+        *,
+        duration_seconds: int,
+        previous: dict | None,
+        notify: Progress | None,
+        budget_preview: BudgetPreview | None,
+    ):
         run_id = config["configurable"]["thread_id"]
         if run_id in self._active_runs:
             raise ValueError("该 run_id 正在执行")
@@ -503,7 +562,12 @@ class ContentPipeline:
         started = utc_now()
         calls = list(previous["calls"]) if previous else []
         token = model_calls.set(calls)
-        budget = RunBudget(self.settings, previous["budget"] if previous else None)
+        budget = RunBudget(
+            self.settings,
+            previous["budget"] if previous else None,
+            duration_seconds=duration_seconds,
+            preview=budget_preview,
+        )
         budget_token = run_budget.set(budget)
         try:
             async with self.services.session():
@@ -556,25 +620,41 @@ class ContentPipeline:
         *,
         run_id: str | None = None,
         notify: Progress | None = None,
+        budget_preview: BudgetPreview | None = None,
     ):
-        state = initial_state(request, run_id)
-        config = self._config(state["run_id"])
+        recommendation = self.settings.recommended_budget(request.duration_seconds)
+        limit = self.settings.effective_budget(recommendation).review_attempts
+        state = initial_state(request, run_id, limit)
+        config = self._config(state["run_id"], limit)
         if self.graph.get_state(config).values:
             raise ValueError("run_id 已存在，请使用新 ID 或调用 resume")
-        return await self._execute(state, config, previous=None, notify=notify)
+        return await self._execute(
+            state,
+            config,
+            duration_seconds=request.duration_seconds,
+            previous=None,
+            notify=notify,
+            budget_preview=budget_preview,
+        )
 
     async def resume(
-        self, run_id: str, decision: HumanDecision | dict, *, notify: Progress | None = None
+        self,
+        run_id: str,
+        decision: HumanDecision | dict,
+        *,
+        notify: Progress | None = None,
+        budget_preview: BudgetPreview | None = None,
     ):
         # Validate before invoking Command, leaving a checkpoint intact on invalid input.
         decision = HumanDecision.model_validate(decision)
-        config = self._config(run_id)
-        snapshot = self.graph.get_state(config)
+        snapshot = self.graph.get_state({"configurable": {"thread_id": run_id}})
         if not snapshot.next or snapshot.values.get("status") != "awaiting_human":
             raise ValueError("没有可恢复的人工介入检查点；请使用同一个 ContentPipeline 实例")
         return await self._execute(
             Command(resume=decision.model_dump()),
-            config,
+            self._config(run_id, snapshot.values["review_limit"]),
+            duration_seconds=snapshot.values["request"].duration_seconds,
             previous=self._pending_execution.get(run_id),
             notify=notify,
+            budget_preview=budget_preview,
         )

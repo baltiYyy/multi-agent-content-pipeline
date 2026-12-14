@@ -43,9 +43,39 @@ def main():
             ["--scenario", "always_reject", "--interactive"],
             '{"action":"abort","reviewer":"cli-test"}\n',
         ),
+        (
+            "dynamic_review_limit",
+            "succeeded",
+            0,
+            ["--duration", "180"],
+            None,
+        ),
+        (
+            "manual_review_limit",
+            "failed",
+            1,
+            [
+                "--duration",
+                "120",
+                "--max-review-attempts",
+                "2",
+                "--scenario",
+                "always_reject",
+                "--on-review-limit",
+                "fail",
+            ],
+            None,
+        ),
     ]
     evidence = []
     for name, expected_status, expected_code, options, stdin in cases:
+        case_env = environment.copy()
+        cwd = ROOT
+        if name == "dynamic_review_limit":
+            # Exercise recommendation independently of local .env overrides.
+            cwd = args.output_dir
+            case_env.pop("MAX_REVIEW_ATTEMPTS", None)
+            case_env.update(REVIEW_BUDGET_FORMULA="{}", MAX_VIDEO_SECONDS="1800")
         output = args.output_dir / f"cli_{name}.json"
         command = [
             sys.executable,
@@ -64,8 +94,8 @@ def main():
         ]
         completed = subprocess.run(
             command,
-            cwd=ROOT,
-            env=environment,
+            cwd=cwd,
+            env=case_env,
             input=stdin,
             capture_output=True,
             text=True,
@@ -75,6 +105,20 @@ def main():
         )
         state = json.loads(output.read_text(encoding="utf-8")) if output.exists() else {}
         passed = completed.returncode == expected_code and state.get("status") == expected_status
+        budget = state.get("execution", {}).get("budget", {})
+        if name == "dynamic_review_limit":
+            passed = (
+                passed
+                and budget.get("recommended_review_attempts") == 6
+                and budget.get("max_review_attempts") == 6
+            )
+        if name == "manual_review_limit":
+            passed = (
+                passed
+                and budget.get("max_review_attempts") == 2
+                and state.get("review_attempts") == 2
+                and state.get("review_stop_reason") == "review_limit"
+            )
         evidence.append(
             {
                 "case": name,
@@ -83,6 +127,8 @@ def main():
                 "exit_code": completed.returncode,
                 "status": state.get("status"),
                 "review_attempts": state.get("review_attempts"),
+                "review_limit": budget.get("max_review_attempts"),
+                "recommended_review_limit": budget.get("recommended_review_attempts"),
                 "passed": passed,
                 "stdout": completed.stdout,
                 "stderr": completed.stderr,

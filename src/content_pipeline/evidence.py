@@ -75,6 +75,34 @@ def evidence_terms(text: str) -> set[str]:
     return words
 
 
+def focus_excerpt(excerpt: str, query: str, limit: int) -> str:
+    """Keep verbatim, relevant sentences within a downstream prompt budget."""
+    if len(excerpt) <= limit:
+        return excerpt
+    terms = evidence_terms(query)
+    pieces = [piece.strip() for piece in _SENTENCES.split(excerpt) if piece.strip()]
+    ranked = sorted(
+        range(len(pieces)),
+        key=lambda index: (
+            -len(evidence_terms(pieces[index]) & terms) / (len(pieces[index]) or 1) ** 0.5,
+            index,
+        ),
+    )
+    selected = {}
+    remaining = limit
+    for index in dict.fromkeys([0, *ranked]):
+        if remaining < 40:
+            break
+        piece = pieces[index]
+        if len(piece) > remaining - 3:
+            if selected:
+                continue
+            piece = piece[: remaining - 4] + "…"
+        selected[index] = piece
+        remaining -= len(piece) + 3
+    return "\n…\n".join(selected[index] for index in sorted(selected))
+
+
 def source_excerpt(raw: str, summary: str, *, title: str, query: str) -> str:
     """Keep the lead and relevant original passages. Use real search excerpts if needed."""
     snippets = _article_passages(summary, title)

@@ -68,6 +68,8 @@ async def test_invalid_source_reference_fails_business_boundary(settings):
     )
     assert state["status"] == "failed"
     assert state["errors"][0].kind == "schema"
+    assert state["errors"][0].attempts == 3
+    assert state["execution"]["calls"][-1]["validation_errors"][0]["field"] == "source_ids"
 
 
 async def test_model_transient_error_recovers(settings):

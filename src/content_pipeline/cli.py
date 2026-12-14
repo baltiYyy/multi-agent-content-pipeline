@@ -5,7 +5,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from .config import Settings
+from .config import Settings, VideoDurationError
 from .evaluation import evaluate
 from .models import ContentRequest, HumanDecision
 from .run_data import public_state, save_run
@@ -21,12 +21,16 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument("--search-mode", choices=["mock", "tavily"])
         command.add_argument("--llm-provider", choices=["openai", "deepseek"])
         command.add_argument(
-            "--max-run-tokens", type=int, help="单次 Run 的 Token 上限（默认 45000，可由环境配置）"
+            "--max-run-tokens", type=int, help="覆盖按目标视频时长推荐的单次 Run Token 上限"
         )
-        command.add_argument("--max-run-seconds", type=float)
+        command.add_argument(
+            "--max-run-seconds", type=float, help="覆盖按目标视频时长推荐的单次 Run 执行秒数"
+        )
         command.add_argument("--max-search-calls", type=int)
         command.add_argument("--search-top-n", type=int)
-        command.add_argument("--max-review-attempts", type=int)
+        command.add_argument(
+            "--max-review-attempts", type=int, help="覆盖按目标视频时长推荐的每轮自动审核上限"
+        )
         command.add_argument("--output", type=Path, default=Path("runs") / f"{name}.json")
         if name == "run":
             command.add_argument("--category", required=True)
@@ -72,7 +76,6 @@ async def execute(args) -> int:
         return 0 if report["all_mechanical_checks_passed"] else 1
     if settings.llm_mode == "real" and args.scenario != "pass":
         raise ValueError("--scenario 仅适用于 Mock 模型")
-    pipeline = ContentPipeline(settings, mock_scenario=args.scenario)
     request_args = {
         "category": args.category,
         "brief": args.brief,
@@ -81,7 +84,19 @@ async def execute(args) -> int:
     }
     if args.platforms:
         request_args["platforms"] = args.platforms
-    state = await pipeline.run(ContentRequest(**request_args))
+    request = ContentRequest(**request_args)
+    recommendation = settings.recommended_budget(request.duration_seconds)
+    limits = settings.effective_budget(recommendation)
+    print(
+        f"Run 资源上限 {limits.tokens:,} Token / {limits.seconds:g} 秒 / "
+        f"每轮自动审核 {limits.review_attempts} 次"
+        f"（按 {request.duration_seconds} 秒目标推荐 "
+        f"{recommendation.tokens:,} Token / {recommendation.seconds:g} 秒 / "
+        f"{recommendation.review_attempts} 次自动审核）",
+        flush=True,
+    )
+    pipeline = ContentPipeline(settings, mock_scenario=args.scenario)
+    state = await pipeline.run(request)
     save_run(args.output, public_state(state))
     while state["status"] == "awaiting_human" and args.interactive:
         print(
@@ -102,6 +117,8 @@ async def execute(args) -> int:
         f"结果：{args.output.resolve()}"
     )
     budget = state["execution"]["budget"]
+    if state["review_stop_reason"]:
+        print(f"自动审核停止原因：{state['review_stop_reason']}")
     if reason := budget["termination"]:
         actual = budget["reported_tokens"]
         actual_label = "未记录" if actual is None else f"{actual:,}"
@@ -125,6 +142,9 @@ def main() -> int:
     args = parser().parse_args()
     try:
         return asyncio.run(execute(args))
+    except VideoDurationError as exc:
+        print(str(exc))
+        return 1
     except (ValueError, ValidationError) as exc:
         # Never print Pydantic input values or SecretStr validation context.
         print(f"配置或输入无效（{type(exc).__name__}）。请检查参数、.env 与 .env.example。")

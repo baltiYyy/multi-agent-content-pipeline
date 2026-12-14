@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 from langchain_core.messages import AIMessage
 
+from content_pipeline.budget import BudgetExceeded, RunBudget
 from content_pipeline.calibration import ESTIMATOR, TokenCalibration
 from content_pipeline.mock import MockModel
 from content_pipeline.models import ContentRequest
@@ -85,6 +86,44 @@ def test_two_disagreeing_runs_keep_conservative_fallback(tmp_path):
     history(tmp_path, "two", [1.6, 1.7, 1.8])
     estimate = TokenCalibration(tmp_path).estimate("test-model", "review", 4000)
     assert (estimate.basis, estimate.tokens) == ("conservative_default", 4000)
+
+
+def test_compacted_long_tasks_use_larger_history_only_for_same_model_and_task(tmp_path):
+    for index in range(2):
+        history(tmp_path, str(index), [0.46, 0.47], role="script_segment", baseline=15000)
+    calibrated = TokenCalibration(tmp_path)
+    selected = calibrated.estimate("test-model", "script_segment", 6400)
+    assert selected.basis == "history_long_task"
+    assert selected.samples == 4 and selected.tokens == 4800
+    assert calibrated.estimate("test-model", "script_outline", 6400).samples == 0
+    assert calibrated.estimate("other-model", "script_segment", 6400).samples == 0
+    assert calibrated.estimate("test-model", "script_segment", 4000).samples == 0
+
+
+async def test_adjacent_sizes_allow_replay_at_real_review_budget_boundary(tmp_path, settings):
+    history(tmp_path, "older", [0.47], model="deepseek-flash", baseline=9000)
+    history(tmp_path, "recent", [0.45, 0.45], model="deepseek-flash", baseline=9900)
+    calibration = TokenCalibration(tmp_path)
+    estimate = calibration.estimate("deepseek-flash", "review", 10215)
+    assert (estimate.basis, estimate.samples, estimate.tokens) == ("history_nearby", 3, 6640)
+    assert calibration.estimate("deepseek-flash", "review", 13000).basis == "conservative_default"
+    assert calibration.estimate("deepseek-v4-pro", "review", 10215).basis == "conservative_default"
+    assert calibration.estimate("deepseek-flash", "script", 10215).basis == "conservative_default"
+
+    original_limits = settings.model_copy(update={"max_run_tokens": 45_000})
+    before = RunBudget(original_limits)
+    after = RunBudget(original_limits)
+    for budget in (before, after):
+        used = await budget.reserve_model("script", 1, 1500, 1000)
+        await budget.settle_model(used, 36245, node="script", dispatched=True)
+    with pytest.raises(BudgetExceeded):
+        await before.reserve_model("review", 1, 10215, 2100)
+    review = await after.reserve_model("review", 1, estimate.tokens, 2100)
+    assert review.tokens == 8740 and review.output_limit == 2100
+    await after.settle_model(review, 6000, node="review", dispatched=True)
+    assert after.report().reported_tokens == 42245
+    assert after.report().remaining_tokens == 2755
+    assert after.report().reserved_tokens == 0
 
 
 async def test_gateway_calibrated_parallel_admission_preserves_exact_usage(tmp_path, settings):

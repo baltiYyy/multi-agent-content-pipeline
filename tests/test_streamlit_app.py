@@ -61,13 +61,40 @@ def test_mock_review_rollback_and_script_versions(monkeypatch):
 
 def test_long_video_shows_chapters_and_proportional_timeline():
     app = AppTest.from_file(str(ROOT / "streamlit_app.py"), default_timeout=20).run()
-    next(widget for widget in app.number_input if widget.label == "视频时长（秒）").set_value(300)
+    next(widget for widget in app.number_input if widget.label == "视频时长（秒）").set_value(
+        300
+    ).run()
+    assert any("210,000 Token / 780 秒" in item.value for item in app.caption)
     button(app, "开始生产").click().run()
     assert not app.exception
     assert app.session_state.record["status"] == "succeeded"
+    budget = app.session_state.record["execution"]["budget"]
+    assert (budget["max_tokens"], budget["max_seconds"]) == (210_000, 780)
     assert any("分段大纲 · 5 段" == item.label for item in app.expander)
-    assert "05:00" in html(app) and "符合目标时长" in html(app)
+    assert "符合目标时长" in html(app)
+    selectbox(app, "查看章节").select(4).run()
+    assert "05:00" in html(app)
     assert any(item.label == "下载完整编导 ZIP" for item in app.get("download_button"))
+
+
+def test_1800_second_console_shows_budget_and_groups_storyboard(monkeypatch):
+    monkeypatch.setenv("MAX_VIDEO_SECONDS", "1800")
+    app = AppTest.from_file(str(ROOT / "streamlit_app.py"), default_timeout=20).run()
+    duration = next(widget for widget in app.number_input if widget.label == "视频时长（秒）")
+    assert duration.proto.max == 1800
+    duration.set_value(1800).run()
+    assert any("960,000 Token / 3780 秒" in item.value for item in app.caption)
+    next(widget for widget in app.number_input if widget.label == "Run Token 上限").set_value(
+        800000
+    ).run()
+    assert any("800,000 Token / 3780 秒" in item.value for item in app.caption)
+    button(app, "开始生产").click().run()
+    assert not app.exception
+    budget = app.session_state.record["execution"]["budget"]
+    assert (budget["max_tokens"], budget["max_seconds"]) == (800_000, 3780)
+    selectbox(app, "查看章节").select(29).run()
+    assert not app.exception and "30:00" in html(app)
+    assert sum(item.label.startswith("镜头 ") for item in app.expander) < 15
 
 
 def test_waiting_human_and_actual_resume(monkeypatch):
@@ -92,6 +119,35 @@ def test_waiting_human_and_actual_resume(monkeypatch):
     assert any("已达到人工追加修改轮数上限" in item.value for item in app.error)
     assert app.session_state.record["human_decisions"][0]["feedback"] == "补充演示"
     assert any("NOT_APPROVED" in item.value for item in app.warning)
+    assert len([item for item in app.get("download_button") if "候选稿" in item.proto.label]) == 2
+
+
+def test_review_controls_and_stagnation_reason(monkeypatch):
+    class PersistentIssue(MockModel):
+        def output(self, role, payload):
+            result = super().output(role, payload)
+            if role in {"review", "review_long"}:
+                result["issues"] = ["关键测试数据缺少来源"]
+                result["critical_issues"] = result["issues"]
+            return result
+
+    build = workflow.build_services
+    monkeypatch.setattr(
+        workflow, "build_services", lambda settings, **_: build(settings, backend=PersistentIssue())
+    )
+    monkeypatch.setenv("ON_REVIEW_LIMIT", "human")
+    monkeypatch.setenv("MAX_REVIEW_ATTEMPTS", "1")
+    monkeypatch.setenv("REVIEW_BUDGET_FORMULA", "{}")
+    app = AppTest.from_file(str(ROOT / "streamlit_app.py"), default_timeout=20).run()
+    next(widget for widget in app.number_input if widget.label == "视频时长（秒）").set_value(180)
+    next(widget for widget in app.number_input if widget.label == "自动审核次数上限").set_value(4)
+    button(app, "开始生产").click().run()
+    assert not app.exception
+    assert app.session_state.record["status"] == "awaiting_human"
+    assert any("每轮推荐 6 次 · 本次采用 4 次" in item.value for item in app.caption)
+    assert any("当前审核轮已用 2 / 4 次 · 剩余 2 次" in item.value for item in app.caption)
+    assert any("已完成内容修订 1 次 · 结构化输出重试 0 次" in c.value for c in app.caption)
+    assert any("等待人工处理 · 审核未收敛" in item.value for item in app.warning)
     assert len([item for item in app.get("download_button") if "候选稿" in item.proto.label]) == 2
 
 
@@ -131,6 +187,33 @@ async def test_open_historical_run_and_render_legacy_usage(settings, monkeypatch
     assert any(item.label == "输入 Token" and item.value == "120" for item in app.metric)
     event_row = html(app).split('<th scope="row">topic.search</th>', 1)[1].split("</tr>", 1)[0]
     assert event_row.count("<td>未记录</td>") == 2
+
+
+def test_schema_error_shows_retry_fields_and_keeps_candidate(monkeypatch):
+    class RejectThenInvalid(MockModel):
+        async def ainvoke(self, role, schema, payload):
+            output = self.output(role, payload)
+            if role == "script_segment" and payload.get("review_feedback"):
+                output.pop("exit_context")
+            return output
+
+    build = workflow.build_services
+    monkeypatch.setattr(
+        workflow,
+        "build_services",
+        lambda settings, **_: build(settings, backend=RejectThenInvalid("reject_once")),
+    )
+    app = AppTest.from_file(str(ROOT / "streamlit_app.py"), default_timeout=20).run()
+    next(widget for widget in app.number_input if widget.label == "视频时长（秒）").set_value(120)
+    button(app, "开始生产").click().run()
+    assert not app.exception
+    assert any("已完成脚本版本 · V1" in item.value for item in app.caption)
+    assert any("3 次" in item.value and "script_segment" in item.value for item in app.error)
+    matches = [item.value for item in app.dataframe if "失败字段" in item.value.columns]
+    assert len(matches) == 1
+    assert matches[0]["失败字段"].tolist() == ["exit_context"] * 3
+    assert matches[0]["校验原因"].tolist() == ["缺少必填字段"] * 3
+    assert len([item for item in app.get("download_button") if "候选稿" in item.proto.label]) == 2
 
 
 def test_review_budget_stop_has_a_distinct_label(monkeypatch):

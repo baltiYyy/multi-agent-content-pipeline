@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from pydantic import TypeAdapter
+from pydantic import NonNegativeInt, TypeAdapter
 
 from .models import (
     BudgetReport,
@@ -14,9 +14,11 @@ from .models import (
     DistributionResult,
     ErrorInfo,
     HumanRecord,
+    PartialScript,
     PlatformPlan,
     RejectedCandidate,
     ReviewResult,
+    ReviewStop,
     RevisionTask,
     ScriptResult,
     SearchBundle,
@@ -116,10 +118,15 @@ def load_run(data: bytes) -> dict:
     if not isinstance(record, dict) or not isinstance(record.get("run_id"), str):
         raise ValueError("请选择单次工作流的 JSON 结果。")
     TypeAdapter(Status).validate_python(record.get("status"))
+    TypeAdapter(ReviewStop | None).validate_python(record.get("review_stop_reason"))
+    for key in ("review_attempts", "review_in_cycle", "human_revisions"):
+        if record.get(key) is not None:
+            TypeAdapter(NonNegativeInt).validate_python(record[key], strict=True)
     record["request"] = ContentRequest.model_validate(record.get("request")).model_dump()
     for key, contract in (
         ("topic", TopicResult),
         ("script", ScriptResult),
+        ("partial_script", PartialScript),
         ("distribution", DistributionResult),
         ("search_plan", SearchPlan),
         ("search_bundle", SearchBundle),

@@ -6,7 +6,12 @@ from pydantic import SecretStr
 
 from content_pipeline.budget import RunBudget, run_budget
 from content_pipeline.config import Settings
-from content_pipeline.models import ScriptSegment, TopicDraft
+from content_pipeline.models import (
+    LongReviewAssessment,
+    ReviewAssessment,
+    ScriptSegment,
+    TopicDraft,
+)
 from content_pipeline.runtime import LiveModel, ModelGateway, PipelineFailure, model_calls
 
 
@@ -54,7 +59,7 @@ async def test_deepseek_env_drives_real_structured_http_request(tmp_path, role):
             "factual_source_ids": ["test-1"],
         }
         invalid_output = {**output, "shots": [dict(output["shots"][0], duration_seconds=59)]}
-        maximum = 3140
+        maximum = 2600
     requests = []
 
     def handler(request):
@@ -63,10 +68,29 @@ async def test_deepseek_env_drives_real_structured_http_request(tmp_path, role):
         assert request.headers["authorization"] == "Bearer fixture-only"
         body = json.loads(request.content)
         assert body["model"] == "deepseek-flash"
-        assert body["tools"][0]["function"]["name"] == schema.__name__
+        if role == "topic":
+            assert body["tools"][0]["function"]["name"] == schema.__name__
+        else:
+            assert body["response_format"] == {"type": "json_object"} and "tools" not in body
         assert body["thinking"] == {"type": "disabled"}
-        assert body["max_tokens"] == maximum
+        repair = role == "script_segment" and len(requests) > 1
+        assert body["max_tokens"] == (640 if repair else maximum)
         arguments = output if len(requests) > 1 else invalid_output
+        if repair:
+            assert "镜头合计 59 秒，目标 60 秒" in body["messages"][-1]["content"]
+            arguments = {"duration_updates": [{"local_index": 1, "duration_seconds": 60}]}
+        message = {"role": "assistant", "content": json.dumps(arguments)}
+        if role == "topic":
+            message.update(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call-fixture",
+                        "type": "function",
+                        "function": {"name": schema.__name__, "arguments": json.dumps(arguments)},
+                    }
+                ],
+            )
         return httpx.Response(
             200,
             json={
@@ -74,25 +98,17 @@ async def test_deepseek_env_drives_real_structured_http_request(tmp_path, role):
                 "object": "chat.completion",
                 "created": 1,
                 "model": "deepseek-flash",
-                "usage": {"prompt_tokens": 200, "completion_tokens": 30, "total_tokens": 230},
+                "usage": {
+                    "prompt_tokens": 200,
+                    "completion_tokens": 30,
+                    "total_tokens": 230,
+                    "completion_tokens_details": {"reasoning_tokens": 3},
+                },
                 "choices": [
                     {
                         "index": 0,
-                        "finish_reason": "tool_calls",
-                        "message": {
-                            "role": "assistant",
-                            "content": "",
-                            "tool_calls": [
-                                {
-                                    "id": "call-fixture",
-                                    "type": "function",
-                                    "function": {
-                                        "name": schema.__name__,
-                                        "arguments": json.dumps(arguments),
-                                    },
-                                }
-                            ],
-                        },
+                        "finish_reason": "tool_calls" if role == "topic" else "stop",
+                        "message": message,
                     }
                 ],
             },
@@ -115,6 +131,7 @@ async def test_deepseek_env_drives_real_structured_http_request(tmp_path, role):
     assert attempts == len(requests) == 2
     assert [row["outcome"] for row in entries] == ["schema_error", "ok"]
     assert [row["total_tokens"] for row in entries] == [230, 230]
+    assert [row["reasoning_tokens"] for row in entries] == [3, 3]
     assert budget.report().reported_tokens == 460
     assert [row["model"] for row in entries] == ["deepseek-flash", "deepseek-flash"]
     assert backend.mode == "real"
@@ -152,6 +169,72 @@ async def test_deepseek_authentication_failure_never_uses_another_provider(setti
     assert caught.value.error.kind == "model"
     assert "HTTP 401" in caught.value.error.message
     assert "private provider body" not in caught.value.error.message
+
+
+@pytest.mark.parametrize("role,maximum", [("review", 2100), ("review_long", 2300)])
+async def test_review_validates_deepseek_json_output_without_tools(settings, role, maximum):
+    settings = settings.model_copy(
+        update={"llm_provider": "deepseek", "deepseek_api_key": SecretStr("fixture-only")}
+    )
+    dimensions = ["relevance", "structure", "logic", "pacing", "audience", "facts_safety"]
+    response = {
+        "dimensions": [{"dimension": key, "score": 4, "reason": "核验完成"} for key in dimensions],
+        "issues": ["镜头7的数字缺乏依据"],
+        "suggestions": [],
+        "overall_reason": "有一处待修",
+    }
+    if role == "review_long":
+        response["issue_locations"] = [{"issue_number": 1, "scope": "local", "shot_numbers": [7]}]
+    schema = LongReviewAssessment if role == "review_long" else ReviewAssessment
+    requested = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        assert body["response_format"] == {"type": "json_object"}
+        assert "tools" not in body
+        assert body["thinking"] == {"type": "disabled"} and body["max_tokens"] == maximum
+        requested.append(body)
+        answer = response
+        if len(requested) == 1:
+            answer = {
+                **response,
+                "dimensions": [
+                    {**response["dimensions"][0], "score_note": "unexpected"},
+                    *response["dimensions"][1:],
+                ],
+            }
+        else:
+            assert "不添加额外键" in body["messages"][-1]["content"]
+        return httpx.Response(
+            200,
+            json={
+                "id": "test",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "deepseek-flash",
+                "usage": {"prompt_tokens": 200, "completion_tokens": 50, "total_tokens": 250},
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": json.dumps(answer)},
+                    }
+                ],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        gateway = ModelGateway(LiveModel(settings, http_async_client=client), settings)
+        budget = RunBudget(settings)
+        budget_token = run_budget.set(budget)
+        try:
+            result, attempts = await gateway.generate(role, schema, {})
+        finally:
+            run_budget.reset(budget_token)
+    assert attempts == len(requested) == 2 and budget.report().reported_tokens == 500
+    assert result.issues == response["issues"]
+    if role == "review_long":
+        assert result.issue_locations[0].shot_numbers == [7]
 
 
 def test_deepseek_missing_key_does_not_use_openai_credential(settings):

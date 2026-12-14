@@ -12,6 +12,8 @@ from statistics import median
 ESTIMATOR = "chars-v1"
 _MIN_SAMPLES = 3
 _MIN_RUNS = 2
+_NEARBY_SIZE_TOLERANCE = 0.15
+_LONG_SCRIPT_TASKS = {"script_outline", "script_segment"}
 
 
 @dataclass(frozen=True)
@@ -19,14 +21,11 @@ class InputEstimate:
     baseline: int
     factor: float = 1.0
     samples: int = 0
+    basis: str = "conservative_default"
 
     @property
     def tokens(self) -> int:
         return ceil(self.baseline * self.factor)
-
-    @property
-    def basis(self) -> str:
-        return "history" if self.samples else "conservative_default"
 
 
 def _band(tokens: int) -> str:
@@ -61,7 +60,9 @@ def _pairs(record):
     for call in calls:
         if not isinstance(call, dict) or call.get("mode") != "real":
             continue
-        model, role, index = call.get("model"), call.get("task"), call.get("call")
+        model = call.get("model")
+        role = call.get("calibration_task") or call.get("task")
+        index = call.get("call")
         if not isinstance(model, str) or not model or not isinstance(role, str):
             continue
         if model != execution.get("requested_model") or type(index) is not int or index < 1:
@@ -77,7 +78,7 @@ def _pairs(record):
         if type(baseline) is int and baseline > 0 and type(actual) is int and actual > 0:
             ratio = actual / baseline
             if 0.3 <= ratio <= 2:
-                yield (model, role, _band(baseline)), index, ratio
+                yield (model, role), index, baseline, ratio
 
 
 class TokenCalibration:
@@ -102,14 +103,32 @@ class TokenCalibration:
                 continue
             if not isinstance(record, dict) or not isinstance(run_id := record.get("run_id"), str):
                 continue
-            for key, index, ratio in _pairs(record):
+            for key, index, baseline, ratio in _pairs(record):
                 if (run_id, index) in seen:
                     continue
                 seen.add((run_id, index))
-                self.samples[key][run_id].append(ratio)
+                self.samples[key][run_id].append((baseline, ratio))
 
     def estimate(self, model: str, role: str, baseline: int) -> InputEstimate:
-        runs = self.samples.get((model, role, _band(baseline)), {})
+        history = self.samples.get((model, role), {})
+        same_band, nearby, long_task = defaultdict(list), defaultdict(list), defaultdict(list)
+        band = _band(baseline)
+        for run_id, samples in history.items():
+            for size, ratio in samples:
+                if _band(size) == band:
+                    same_band[run_id].append(ratio)
+                if abs(size - baseline) <= baseline * _NEARBY_SIZE_TOLERANCE:
+                    nearby[run_id].append(ratio)
+                if role in _LONG_SCRIPT_TASKS and baseline <= size <= 3 * baseline:
+                    long_task[run_id].append(ratio)
+
+        runs, basis, floor = same_band, "history", 0.55
+        if len(runs) < _MIN_RUNS or sum(map(len, runs.values())) < _MIN_SAMPLES:
+            runs, basis, floor = nearby, "history_nearby", 0.65
+        if len(runs) < _MIN_RUNS or sum(map(len, runs.values())) < _MIN_SAMPLES:
+            # Long-script evidence was compacted. Borrow only larger samples of
+            # the same task and model, with a higher reservation floor.
+            runs, basis, floor = long_task, "history_long_task", 0.75
         count = sum(map(len, runs.values()))
         if count < _MIN_SAMPLES or len(runs) < _MIN_RUNS:
             return InputEstimate(baseline)
@@ -119,5 +138,5 @@ class TokenCalibration:
         if len(per_run) == 2 and max(per_run) > 1.35 * min(per_run):
             return InputEstimate(baseline)
         typical = median(per_run)
-        factor = round(max(0.55, min(1.6, typical * 1.2)), 3)
-        return InputEstimate(baseline, factor, count)
+        factor = round(max(floor, min(1.6, typical * 1.2)), 3)
+        return InputEstimate(baseline, factor, count, basis)

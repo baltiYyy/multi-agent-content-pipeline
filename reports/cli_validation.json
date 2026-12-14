@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-08T04:05:29.256431+00:00",
+  "generated_at": "2026-12-14T10:15:28.649727+00:00",
   "mode": "mock",
   "cases": [
     {
@@ -8,6 +8,8 @@
       "exit_code": 0,
       "status": "succeeded",
       "review_attempts": 1,
+      "review_limit": 5,
+      "recommended_review_limit": 5,
       "passed": true
     },
     {
@@ -16,6 +18,8 @@
       "exit_code": 0,
       "status": "succeeded",
       "review_attempts": 2,
+      "review_limit": 5,
+      "recommended_review_limit": 5,
       "passed": true
     },
     {
@@ -23,7 +27,9 @@
       "expected_exit_code": 1,
       "exit_code": 1,
       "status": "failed",
-      "review_attempts": 3,
+      "review_attempts": 5,
+      "review_limit": 5,
+      "recommended_review_limit": 5,
       "passed": true
     },
     {
@@ -31,7 +37,9 @@
       "expected_exit_code": 2,
       "exit_code": 2,
       "status": "awaiting_human",
-      "review_attempts": 3,
+      "review_attempts": 5,
+      "review_limit": 5,
+      "recommended_review_limit": 5,
       "passed": true
     },
     {
@@ -39,7 +47,9 @@
       "expected_exit_code": 0,
       "exit_code": 0,
       "status": "succeeded",
-      "review_attempts": 3,
+      "review_attempts": 5,
+      "review_limit": 5,
+      "recommended_review_limit": 5,
       "passed": true
     },
     {
@@ -47,10 +57,32 @@
       "expected_exit_code": 1,
       "exit_code": 1,
       "status": "cancelled",
-      "review_attempts": 3,
+      "review_attempts": 5,
+      "review_limit": 5,
+      "recommended_review_limit": 5,
+      "passed": true
+    },
+    {
+      "case": "dynamic_review_limit",
+      "expected_exit_code": 0,
+      "exit_code": 0,
+      "status": "succeeded",
+      "review_attempts": 1,
+      "review_limit": 6,
+      "recommended_review_limit": 6,
+      "passed": true
+    },
+    {
+      "case": "manual_review_limit",
+      "expected_exit_code": 1,
+      "exit_code": 1,
+      "status": "failed",
+      "review_attempts": 2,
+      "review_limit": 2,
+      "recommended_review_limit": 6,
       "passed": true
     }
   ],
   "passed": true,
-  "scope": "Mock CLI subprocess regression; only outcomes are included in the public report."
+  "scope": "Mock CLI subprocess regression; public summary omits local paths and raw output."
 }

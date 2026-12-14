@@ -19,8 +19,10 @@ from pydantic import (
     field_serializer,
     model_validator,
 )
+from pydantic_core import PydanticCustomError
 from typing_extensions import TypedDict
 
+from .config import MIN_VIDEO_SECONDS
 from .source_policy import Kind
 
 Platform = Literal["抖音", "小红书", "Bilibili"]
@@ -42,7 +44,7 @@ class ContentRequest(Contract):
     category: Text
     brief: Text = "制作面向普通观众的实用短视频，区分事实与观点。"
     audience: Text = "对该品类感兴趣的普通观众"
-    duration_seconds: int = Field(default=60, ge=15, le=300)
+    duration_seconds: int = Field(default=60, ge=MIN_VIDEO_SECONDS)
     platforms: list[Platform] = Field(default_factory=lambda: ["抖音", "小红书", "Bilibili"])
 
     @model_validator(mode="after")
@@ -139,13 +141,26 @@ class TopicDraft(Contract):
     core_idea: Text
     source_ids: list[Text] = Field(min_length=1)
 
+    @model_validator(mode="after")
+    def available_sources(self, info: ValidationInfo) -> TopicDraft:
+        context = info.context or {}
+        allowed = context.get("source_ids")
+        if allowed is not None and not set(self.source_ids) <= set(allowed):
+            raise PydanticCustomError("topic_source_ids", "选题引用须来自本轮检索返回的来源 ID")
+        anchors = context.get("news_anchor_source_ids")
+        if anchors is not None and self.source_ids[0] not in anchors:
+            raise PydanticCustomError(
+                "topic_source_anchor", "首条引用须来自 news_anchor_source_ids"
+            )
+        return self
+
 
 class TopicResult(TopicDraft):
     run_id: Text
     schema_version: Literal["1.0"] = "1.0"
     created_at: datetime = Field(default_factory=utc_now)
     category: Text
-    recommended_duration_seconds: int = Field(ge=15, le=300)
+    recommended_duration_seconds: int = Field(ge=MIN_VIDEO_SECONDS)
     heat_is_estimate: Literal[True] = True
     search: SearchBundle
     generation_mode: Literal["mock", "real"]
@@ -189,16 +204,24 @@ class ShotSequence(Contract):
                 raise ValueError("总时长必须为整数")
         draft = handler(value)
         if reported is not None and reported != draft.total_duration_seconds:
-            raise ValueError("镜头时长之和与记录的实际总时长不一致")
+            raise PydanticCustomError(
+                "reported_duration_mismatch",
+                "镜头合计 {actual} 秒，记录总时长 {target} 秒",
+                {"actual": draft.total_duration_seconds, "target": reported},
+            )
         target = (info.context or {}).get("target_duration_seconds")
         if target is not None and target != draft.total_duration_seconds:
-            raise ValueError(f"本次生成的镜头时长合计必须为 {target} 秒")
+            raise PydanticCustomError(
+                "target_duration_mismatch",
+                "镜头合计 {actual} 秒，目标 {target} 秒",
+                {"actual": draft.total_duration_seconds, "target": target},
+            )
         return draft
 
     @model_validator(mode="after")
     def continuous_shot_numbers(self) -> ShotSequence:
         if [s.shot_number for s in self.shots] != list(range(1, len(self.shots) + 1)):
-            raise ValueError("镜头号必须从 1 开始连续递增")
+            raise PydanticCustomError("shot_sequence", "镜头号必须从 1 开始连续递增")
         return self
 
 
@@ -213,17 +236,22 @@ class ScriptDraft(ShotSequence):
 class ChapterOutline(Contract):
     title: str = Field(min_length=1, max_length=80)
     goal: str = Field(min_length=1, max_length=240)
+    duration_weight: int = Field(default=3, ge=1, le=5)
 
 
 class ScriptOutline(Contract):
     continuity: str = Field(min_length=1, max_length=360)
-    chapters: list[ChapterOutline] = Field(min_length=2)
+    chapters: list[ChapterOutline] = Field(min_length=1)
 
     @model_validator(mode="after")
     def chapter_count(self, info: ValidationInfo) -> ScriptOutline:
         count = (info.context or {}).get("chapter_count")
         if count is not None and len(self.chapters) != count:
-            raise ValueError(f"大纲须包含 {count} 段")
+            raise PydanticCustomError(
+                "chapter_count_mismatch",
+                "大纲返回 {actual} 段，目标 {target} 段",
+                {"actual": len(self.chapters), "target": count},
+            )
         return self
 
 
@@ -231,11 +259,27 @@ class ScriptSegment(ShotSequence):
     exit_context: str = Field(min_length=1, max_length=260)
     factual_source_ids: list[Text]
 
+    @model_validator(mode="after")
+    def bounded_generated_chapter(self, info: ValidationInfo) -> ScriptSegment:
+        allowed = (info.context or {}).get("source_ids")
+        if allowed is not None and not set(self.factual_source_ids) <= set(allowed):
+            raise PydanticCustomError("source_ids_invalid", "引用须来自本章 evidence 提供的来源 ID")
+        if (
+            sum(len(shot.visual) + len(shot.dialogue) + len(shot.purpose) for shot in self.shots)
+            > 10_000
+        ):
+            raise PydanticCustomError(
+                "chapter_text_limit", "单章镜头文字超过 10,000 字符，请精简画面和口播"
+            )
+        return self
+
 
 class ScriptChapter(ChapterOutline):
     first_shot: int = Field(ge=1)
     last_shot: int = Field(ge=1)
     exit_context: str = Field(min_length=1, max_length=260)
+    factual_source_ids: list[Text] | None = None
+    planned_seconds: int | None = Field(default=None, gt=0)
 
 
 class ScriptResult(ScriptDraft):
@@ -244,7 +288,7 @@ class ScriptResult(ScriptDraft):
     created_at: datetime = Field(default_factory=utc_now)
     revision: int = Field(ge=1)
     generation_mode: Literal["mock", "real"]
-    target_duration_seconds: int | None = Field(default=None, ge=15, le=300)
+    target_duration_seconds: int | None = Field(default=None, ge=MIN_VIDEO_SECONDS)
     chapters: list[ScriptChapter] = Field(default_factory=list)
     continuity: str = ""
 
@@ -259,9 +303,34 @@ class ScriptResult(ScriptDraft):
         for chapter in self.chapters:
             if chapter.first_shot != next_shot or chapter.last_shot < next_shot:
                 raise ValueError("分段镜头范围必须连续")
+            if chapter.planned_seconds is not None and chapter.planned_seconds != sum(
+                shot.duration_seconds
+                for shot in self.shots[chapter.first_shot - 1 : chapter.last_shot]
+            ):
+                raise ValueError("分段实际时长须与规划一致")
             next_shot = chapter.last_shot + 1
         if self.chapters and next_shot != len(self.shots) + 1:
             raise ValueError("分段范围必须覆盖所有镜头")
+        return self
+
+
+class PartialScript(ScriptDraft):
+    status: Literal["INCOMPLETE"] = "INCOMPLETE"
+    revision: int = Field(ge=1)
+    target_duration_seconds: int = Field(ge=MIN_VIDEO_SECONDS)
+    chapters: list[ScriptChapter] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def incomplete_prefix(self) -> PartialScript:
+        if self.total_duration_seconds >= self.target_duration_seconds:
+            raise ValueError("未完成分镜的实际时长须小于目标")
+        next_shot = 1
+        for chapter in self.chapters:
+            if chapter.first_shot != next_shot or chapter.last_shot < next_shot:
+                raise ValueError("未完成分镜的章节范围不连续")
+            next_shot = chapter.last_shot + 1
+        if next_shot != len(self.shots) + 1:
+            raise ValueError("未完成分镜的章节须覆盖全部已生成镜头")
         return self
 
 
@@ -287,6 +356,17 @@ class ReviewAssessment(Contract):
         return self
 
 
+class ReviewLocation(Contract):
+    issue_number: int = Field(ge=1)
+    scope: Literal["local", "global"]
+    shot_numbers: list[Annotated[int, Field(ge=1)]] = Field(default_factory=list)
+    chapter_numbers: list[Annotated[int, Field(ge=1)]] = Field(default_factory=list)
+
+
+class LongReviewAssessment(ReviewAssessment):
+    issue_locations: list[ReviewLocation] = Field(default_factory=list)
+
+
 class ReviewResult(ReviewAssessment):
     run_id: Text
     schema_version: Literal["1.0"] = "1.0"
@@ -296,6 +376,7 @@ class ReviewResult(ReviewAssessment):
     status: Literal["PASS", "REJECT"]
     rule_issues: list[str]
     evaluation_mode: Literal["mock", "real"]
+    issue_locations: list[ReviewLocation] = Field(default_factory=list)
 
 
 class PlatformDraft(Contract):
@@ -361,9 +442,12 @@ class RejectedCandidate(Contract):
     unresolved_risks: list[str]
 
 
+ReviewStop = Literal["review_limit", "review_stalled"]
+
+
 class ErrorInfo(Contract):
     node: Text
-    kind: Literal["model", "schema", "tool", "review_limit", "human_limit"] | BudgetKind
+    kind: Literal["model", "schema", "tool", "human_limit"] | ReviewStop | BudgetKind
     message: Text
     attempts: int = Field(ge=0)
     created_at: datetime = Field(default_factory=utc_now)
@@ -411,6 +495,7 @@ class TokenBudgetBlock(Contract):
     remaining_tokens: int = Field(ge=0)
     input_estimate: int = Field(ge=0)
     minimum_output: int = Field(ge=1)
+    planned_output_limit: int | None = Field(default=None, ge=1)
     input_estimate_basis: str | None = None
     base_input_estimate: int | None = Field(default=None, ge=0)
     required_tokens: int = Field(ge=1)
@@ -419,8 +504,11 @@ class TokenBudgetBlock(Contract):
 class BudgetReport(Contract):
     max_tokens: int = Field(gt=0)
     max_seconds: float = Field(gt=0)
+    recommended_tokens: int | None = Field(default=None, gt=0)
+    recommended_seconds: float | None = Field(default=None, gt=0)
     max_search_calls: int = Field(gt=0)
     max_review_attempts: int = Field(gt=0)
+    recommended_review_attempts: int | None = Field(default=None, gt=0)
     reported_tokens: int | None = Field(default=None, ge=0)
     unreported_calls: int = Field(ge=0)
     unreported_reserved_tokens: int = Field(default=0, ge=0)
@@ -454,9 +542,12 @@ class PipelineState(TypedDict):
     topic: TopicResult | None
     script: ScriptResult | None
     scripts: list[ScriptResult]
+    partial_script: PartialScript | None
     reviews: list[ReviewResult]
     review_attempts: int
     review_in_cycle: int
+    review_limit: int
+    review_stop_reason: ReviewStop | None
     human_revisions: int
     revision_tasks: list[RevisionTask]
     best_candidate: RejectedCandidate | None

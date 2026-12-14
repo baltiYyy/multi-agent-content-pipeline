@@ -38,19 +38,36 @@ class MockModel:
                 "core_idea": detail,
                 "source_ids": [payload["search"]["sources"][0]["source_id"]],
             }
+        if role == "script_segment_timing":
+            shots = payload["shots"]
+            delta = payload["duration_seconds"] - sum(shot["duration_seconds"] for shot in shots)
+            first = shots[0]
+            return {
+                "duration_updates": [
+                    {
+                        "local_index": 1,
+                        "duration_seconds": first["duration_seconds"] + delta,
+                    }
+                ]
+            }
         if role == "script_outline":
+            first = payload["first_chapter"]
             return {
                 "continuity": "使用同一桌面、对象和时间线，按步骤依次演示。",
                 "chapters": [
-                    {"title": f"第 {index + 1} 段", "goal": f"完成步骤 {index + 1} 并交代结果"}
-                    for index in range(len(payload["chapter_seconds"]))
+                    {
+                        "title": f"第 {index} 段",
+                        "goal": f"完成步骤 {index} 并交代结果",
+                        "duration_weight": 2 + index % 3,
+                    }
+                    for index in range(first, first + payload["chapter_count"])
                 ],
             }
         if role in {"script", "script_segment"}:
             topic = payload["topic"]
             duration = payload.get("duration_seconds", topic["recommended_duration_seconds"])
             category = topic["category"]
-            angle = topic["core_idea"]
+            angle = topic.get("core_idea") or payload["chapter"]["goal"]
             count = max(3, math.ceil(duration / 10))
             base, rest = divmod(duration, count)
             lines = [
@@ -102,7 +119,7 @@ class MockModel:
                 "shots": shots,
                 "factual_source_ids": topic["source_ids"],
             }
-        if role == "review":
+        if role in {"review", "review_long"}:
             reject = self.scenario == "always_reject" or (
                 self.scenario == "reject_once" and payload["script"]["revision"] == 1
             )
