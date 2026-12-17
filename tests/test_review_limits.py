@@ -141,7 +141,6 @@ async def test_stalled_local_review_keeps_best_and_resumes_with_a_new_cycle(sett
 @pytest.mark.parametrize(
     "rounds",
     [
-        [([ISSUE], 2), ([REPHRASED], 3), ([], 4)],
         [([ISSUE, SECONDARY], 2), ([REPHRASED], 2), ([], 4)],
         [([ISSUE], 3), ([OTHER], 2), ([], 4)],
     ],
@@ -154,6 +153,13 @@ async def test_improvement_or_different_issue_allows_more_revisions(settings, ro
     assert state["review_attempts"] == 3
     assert state["review_stop_reason"] is None
     assert [review.status for review in state["reviews"]] == ["REJECT", "REJECT", "PASS"]
+
+
+async def test_score_improvement_without_blocker_change_still_stalls(settings):
+    pipeline = ContentPipeline(settings, backend=ReviewSequence([([ISSUE], 2), ([REPHRASED], 3)]))
+    state = await pipeline.run(ContentRequest(category="科技", duration_seconds=120))
+    assert state["review_stop_reason"] == "review_stalled"
+    assert state["review_attempts"] == 2
 
 
 async def test_failed_review_policy_distinguishes_stall_and_keeps_candidate(settings):

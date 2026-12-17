@@ -194,6 +194,10 @@ async def test_duration_and_segment_generation(target, chapter_count, settings):
     script = state["script"]
     assert script.target_duration_seconds == script.total_duration_seconds == target
     assert len(script.chapters) == chapter_count
+    plan = state["execution"]["budget"]["recommendation"]
+    assert plan["estimated_chapters"] == chapter_count
+    assert plan["estimated_outline_batches"] == (chapter_count + 7) // 8
+    assert "delivery" not in state
     assert [s.shot_number for s in script.shots] == list(range(1, len(script.shots) + 1))
     steps = [c["task"] for c in state["execution"]["calls"] if c["agent"] == "script"]
     assert steps == (

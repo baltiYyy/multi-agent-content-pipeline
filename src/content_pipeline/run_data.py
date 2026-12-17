@@ -8,7 +8,9 @@ from uuid import uuid4
 
 from pydantic import NonNegativeInt, TypeAdapter
 
+from .budget_delivery import budget_delivery
 from .models import (
+    BudgetDelivery,
     BudgetReport,
     ContentRequest,
     DistributionResult,
@@ -165,7 +167,13 @@ def load_run(data: bytes) -> dict:
         raise ValueError("执行指标格式无效。")
     execution = record.get("execution", {})
     if "budget" in execution:
-        BudgetReport.model_validate(execution["budget"])
+        budget = BudgetReport.model_validate(execution["budget"])
+        delivery = budget_delivery(record, budget)
+        if record.get("delivery") is not None:
+            if BudgetDelivery.model_validate(record["delivery"]) != delivery:
+                raise ValueError("降级交付清单与运行记录不一致")
+        if delivery:
+            record["delivery"] = delivery.model_dump(mode="json")
     for key in ("calls", "model_completions"):
         if key in execution:
             TypeAdapter(list[dict]).validate_python(execution[key])

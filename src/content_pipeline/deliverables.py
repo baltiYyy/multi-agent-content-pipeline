@@ -8,7 +8,15 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import xlsxwriter
 
-from .models import ContentRequest, RejectedCandidate, ReviewResult, ScriptResult
+from .budget_delivery import APPROVAL_LABELS, STAGE_LABELS, STOP_LABELS, draft_delivery
+from .models import (
+    BudgetDelivery,
+    ContentRequest,
+    PartialScript,
+    RejectedCandidate,
+    ReviewResult,
+    ScriptResult,
+)
 from .runtime import json_data
 
 STORYBOARD_COLUMNS = {
@@ -39,7 +47,7 @@ _ASSET_RULES = (
 )
 
 
-def storyboard_rows(script: ScriptResult) -> list[dict]:
+def storyboard_rows(script: ScriptResult | PartialScript) -> list[dict]:
     rows = []
     start = 0
     for shot in script.shots:
@@ -65,7 +73,7 @@ def timecode(seconds: int) -> str:
     return f"{seconds // 60:02}:{seconds % 60:02}"
 
 
-def material_rows(script: ScriptResult) -> list[dict]:
+def material_rows(script: ScriptResult | PartialScript) -> list[dict]:
     rows, tracks = [], {}
     for shot in script.shots:
         kind, preparation = next(
@@ -149,7 +157,8 @@ def _md(text: str) -> str:
     return re.sub(r"([\\`*_\[\]#|])", r"\\\1", escape(text))
 
 
-def script_markdown(script: ScriptResult, status: str) -> str:
+def script_markdown(script: ScriptResult | PartialScript, status: str) -> str:
+    ending_label = "已完成部分末句" if isinstance(script, PartialScript) else "结尾"
     lines = [
         f"# {_md(script.title)}",
         "",
@@ -162,7 +171,7 @@ def script_markdown(script: ScriptResult, status: str) -> str:
         f"事实来源 ID：{_md('、'.join(script.factual_source_ids)) or '无'}",
         "",
         f"开场：{_md(script.hook)}",
-        f"结尾：{_md(script.ending)}",
+        f"{ending_label}：{_md(script.ending)}",
         "",
     ]
     chapters = {chapter.first_shot: chapter for chapter in script.chapters}
@@ -224,12 +233,14 @@ def candidate_files(record: dict) -> dict[str, bytes]:
 
 def production_files(record: dict, script: ScriptResult) -> dict[str, bytes]:
     request = ContentRequest.model_validate(record["request"])
-    reviews = [r for r in record.get("reviews", []) if r["script_revision"] == script.revision]
-    approved = bool(reviews and reviews[-1]["status"] == "PASS") or (
-        record.get("approval") == "human_override"
-        and record["script"]["revision"] == script.revision
-    )
-    status = "APPROVED" if approved else ("NOT_APPROVED" if reviews else "UNREVIEWED")
+    status = draft_delivery(record, script.revision).review_status
+    files = _script_files(script, status, request.duration_seconds)
+    return {**files, "run.json": json_data(record).encode("utf-8")}
+
+
+def _script_files(
+    script: ScriptResult | PartialScript, status: str, target: int
+) -> dict[str, bytes]:
     rows = [
         {**row, "start": timecode(row["start"]), "end": timecode(row["end"])}
         for row in storyboard_rows(script)
@@ -237,7 +248,7 @@ def production_files(record: dict, script: ScriptResult) -> dict[str, bytes]:
     materials = material_rows(script)
     notice = (
         f"脚本 V{script.revision} · {status} · "
-        f"实际 {script.total_duration_seconds} 秒 / 目标 {request.duration_seconds} 秒"
+        f"实际 {script.total_duration_seconds} 秒 / 目标 {target} 秒"
     )
     return {
         "storyboard.csv": _csv(STORYBOARD_COLUMNS, rows),
@@ -250,8 +261,72 @@ def production_files(record: dict, script: ScriptResult) -> dict[str, bytes]:
         ),
         "materials.csv": _csv(ASSET_COLUMNS, materials),
         "script.md": script_markdown(script, status).encode("utf-8"),
+    }
+
+
+def delivery_details(delivery: BudgetDelivery) -> list[str]:
+    tokens = delivery.reported_tokens if delivery.reported_tokens is not None else "未记录"
+    remaining = delivery.remaining_tokens if delivery.remaining_tokens is not None else "未记录"
+    details = [
+        f"降级交付 {delivery.status} · {STOP_LABELS[delivery.reason]} · {delivery.node}",
+        "已完成：" + ("、".join(STAGE_LABELS[key] for key in delivery.completed) or "暂无"),
+        "未完成：" + ("、".join(STAGE_LABELS[key] for key in delivery.unfinished) or "无"),
+        f"目标时长 {delivery.target_duration_seconds} 秒",
+        f"Token 实际消耗 {tokens} · 剩余 {remaining}",
+        "已完成平台：" + ("、".join(delivery.completed_platforms) or "暂无"),
+        "未完成平台：" + ("、".join(delivery.unfinished_platforms) or "无"),
+    ]
+    if delivery.draft:
+        details.append(
+            f"当前可用完整稿 V{delivery.draft.revision} · "
+            f"{APPROVAL_LABELS[delivery.draft.review_status]} · "
+            f"对应审核 {delivery.draft.review_attempt or '未记录'}"
+        )
+    if delivery.unfinished_chapters:
+        details.extend(
+            [
+                "已完成章节：" + ("、".join(map(str, delivery.completed_chapters)) or "暂无"),
+                "未完成章节："
+                + "、".join(map(str, delivery.unfinished_chapters))
+                + ("（预计）" if delivery.chapter_count_estimated else ""),
+            ]
+        )
+    if delivery.partial_revision is not None:
+        details.append(f"未完成草稿 V{delivery.partial_revision} · 未完成审核")
+    return details
+
+
+def budget_delivery_files(record: dict) -> dict[str, bytes]:
+    delivery = BudgetDelivery.model_validate(record["delivery"])
+    files = {
+        "delivery.md": (
+            "# 降级交付\n\n"
+            + "\n".join(f"- {_md(item)}" for item in delivery_details(delivery))
+            + "\n"
+        ).encode("utf-8"),
         "run.json": json_data(record).encode("utf-8"),
     }
+    if delivery.draft:
+        script = ScriptResult.model_validate(record["script"])
+        for name, body in _script_files(
+            script, delivery.draft.review_status, delivery.target_duration_seconds
+        ).items():
+            files[f"current/{name}"] = body
+        if attempt := delivery.draft.review_attempt:
+            review = next(
+                review
+                for review in map(ReviewResult.model_validate, record["reviews"])
+                if review.attempt == attempt
+            )
+            files["current/review.json"] = json_data(review).encode("utf-8")
+    if partial := record.get("partial_script"):
+        draft = PartialScript.model_validate(partial)
+        details = _script_files(draft, draft.status, delivery.target_duration_seconds)
+        files.update({f"partial/{name}": body for name, body in details.items()})
+        files["partial/script.json"] = json_data(draft).encode("utf-8")
+    if delivery.best_candidate:
+        files.update(candidate_files(record))
+    return files
 
 
 def production_zip(files: dict[str, bytes]) -> bytes:

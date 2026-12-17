@@ -133,7 +133,13 @@ class MockModel:
                     }
                     for name in names
                 ],
-                "issues": ["模拟问题：演示步骤不够具体"] if reject else [],
+                "issues": [f"模拟问题：第{payload['script']['revision']}项演示步骤不够具体"]
+                if reject
+                else [],
+                "verified_resolutions": [
+                    {"issue_id": item["id"], "evidence": "离线样例中已核验此步骤。"}
+                    for item in payload.get("prior_blockers", [])
+                ],
                 "suggestions": ["为每步增加画面和字幕说明"] if reject else [],
                 "overall_reason": "离线控制流测试结果，不代表真实内容质量。",
             }

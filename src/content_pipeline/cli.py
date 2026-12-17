@@ -6,8 +6,9 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from .config import Settings, VideoDurationError
+from .deliverables import budget_delivery_files, delivery_details, production_zip
 from .evaluation import evaluate
-from .models import ContentRequest, HumanDecision
+from .models import BudgetDelivery, ContentRequest, HumanDecision
 from .run_data import public_state, save_run
 from .workflow import ContentPipeline
 
@@ -85,7 +86,7 @@ async def execute(args) -> int:
     if args.platforms:
         request_args["platforms"] = args.platforms
     request = ContentRequest(**request_args)
-    recommendation = settings.recommended_budget(request.duration_seconds)
+    recommendation = settings.recommended_budget(request.duration_seconds, len(request.platforms))
     limits = settings.effective_budget(recommendation)
     print(
         f"Run 资源上限 {limits.tokens:,} Token / {limits.seconds:g} 秒 / "
@@ -93,6 +94,13 @@ async def execute(args) -> int:
         f"（按 {request.duration_seconds} 秒目标推荐 "
         f"{recommendation.tokens:,} Token / {recommendation.seconds:g} 秒 / "
         f"{recommendation.review_attempts} 次自动审核）",
+        flush=True,
+    )
+    plan = recommendation.plan
+    print(
+        f"推荐依据 {plan.method} · {plan.estimated_chapters} 章 / "
+        f"{plan.estimated_review_calls} 次首轮审核调用 / {plan.platforms} 个平台"
+        + (" · 历史样本范围外推" if plan.extrapolated else ""),
         flush=True,
     )
     pipeline = ContentPipeline(settings, mock_scenario=args.scenario)
@@ -130,6 +138,20 @@ async def execute(args) -> int:
         )
         if block := budget["token_block"]:
             print(f"被拦截请求至少需要预留 {block['required_tokens']:,} Token。")
+    if "delivery" in state:
+        delivery = BudgetDelivery.model_validate(state["delivery"])
+        print("\n".join(delivery_details(delivery)))
+        bundle = production_zip(budget_delivery_files(public_state(state)))
+        archive = args.output.with_name(f"{args.output.stem}.incomplete.zip")
+        try:
+            with archive.open("xb") as file:
+                file.write(bundle)
+        except FileExistsError:
+            # Preserve the earlier hand-off when the destination JSON is reused.
+            archive = archive.with_name(f"{args.output.stem}.{state['run_id']}.incomplete.zip")
+            with archive.open("xb") as file:
+                file.write(bundle)
+        print(f"降级交付包：{archive.resolve()}")
     if state["status"] == "awaiting_human":
         print(
             "内存检查点将在进程退出时释放；需继续审核时请使用 --interactive 或 Python 同实例 API。"

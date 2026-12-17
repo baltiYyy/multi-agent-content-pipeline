@@ -12,7 +12,13 @@ from content_pipeline.models import (
     ScriptSegment,
     TopicDraft,
 )
-from content_pipeline.runtime import LiveModel, ModelGateway, PipelineFailure, model_calls
+from content_pipeline.runtime import (
+    LiveModel,
+    ModelGateway,
+    PipelineFailure,
+    completion_limit,
+    model_calls,
+)
 
 
 @pytest.mark.parametrize("role", ["topic", "script_segment"])
@@ -235,6 +241,140 @@ async def test_review_validates_deepseek_json_output_without_tools(settings, rol
     assert result.issues == response["issues"]
     if role == "review_long":
         assert result.issue_locations[0].shot_numbers == [7]
+
+
+@pytest.mark.parametrize(("with_usage", "truncations"), [(True, 1), (False, 1), (True, 2)])
+async def test_sdk_completion_length_settles_before_a_compact_retry(
+    settings, with_usage, truncations
+):
+    settings = settings.model_copy(
+        update={
+            "llm_provider": "deepseek",
+            "deepseek_api_key": SecretStr("fixture-only"),
+        }
+    )
+    requests = []
+    answer = {
+        "dimensions": [
+            {"dimension": name, "score": 4, "reason": "核验完成"}
+            for name in ("relevance", "structure", "logic", "pacing", "audience", "facts_safety")
+        ],
+        "issues": [],
+        "suggestions": [],
+        "overall_reason": "通过",
+    }
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        truncated = len(requests) <= truncations
+        response = {
+            "id": "test",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "deepseek-flash",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "length" if truncated else "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": ('{"dimensions":[' if truncated else json.dumps(answer)),
+                    },
+                }
+            ],
+        }
+        if not truncated:
+            response["usage"] = {"prompt_tokens": 200, "completion_tokens": 50, "total_tokens": 250}
+        elif with_usage:
+            maximum = body["max_tokens"]
+            response["usage"] = {
+                "prompt_tokens": 200,
+                "completion_tokens": maximum,
+                "total_tokens": 200 + maximum,
+                "completion_tokens_details": {"reasoning_tokens": 300},
+            }
+        return httpx.Response(200, json=response)
+
+    payload = {"script": {"shots": [{}] * 6}, "prior_blockers": [{"id": "ISSUE-001"}]}
+    calls = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        budget = RunBudget(settings)
+        ledger_token = run_budget.set(budget)
+        calls_token = model_calls.set(calls)
+        try:
+            result, attempts = await ModelGateway(
+                LiveModel(settings, http_async_client=client), settings
+            ).generate("review", ReviewAssessment, payload)
+        finally:
+            model_calls.reset(calls_token)
+            run_budget.reset(ledger_token)
+    cap = completion_limit("review", payload)
+    assert result.overall_reason == "通过" and attempts == truncations + 1
+    assert requests[0]["max_tokens"] == cap == 3040
+    assert requests[1]["max_tokens"] == cap
+    if truncations == 2:
+        assert requests[2]["max_tokens"] == cap + 700
+    assert "output_recovery" in requests[1]["messages"][-1]["content"]
+    assert calls[0]["outcome"] == "output_truncated_error" and calls[0]["finish_reason"] == "length"
+    assert calls[1]["retry_kind"] == "output_truncated"
+    report = budget.report()
+    assert report.reported_tokens == ((cap + 200) * truncations + 250 if with_usage else 250)
+    assert report.unreported_calls == (0 if with_usage else 1)
+    assert report.unreported_reserved_tokens == (0 if with_usage else calls[0]["reserved_tokens"])
+    assert report.reserved_tokens == 0
+    assert calls[0]["reasoning_tokens"] == (300 if with_usage else None)
+
+
+async def test_api_timeout_is_bounded_and_keeps_unknown_usage(settings):
+    settings = settings.model_copy(
+        update={
+            "llm_provider": "deepseek",
+            "deepseek_api_key": SecretStr("fixture-only"),
+            "max_model_attempts": 2,
+        }
+    )
+
+    def handler(request):
+        raise httpx.ReadTimeout("private connection", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        gateway = ModelGateway(LiveModel(settings, http_async_client=client), settings)
+        budget = RunBudget(settings)
+        token = run_budget.set(budget)
+        try:
+            with pytest.raises(PipelineFailure) as failure:
+                await gateway.generate("review", ReviewAssessment, {})
+        finally:
+            run_budget.reset(token)
+    assert failure.value.error.kind == "model" and failure.value.error.attempts == 2
+    assert "private connection" not in failure.value.error.message
+    report = budget.report()
+    assert report.unreported_calls == 2 and report.unreported_reserved_tokens > 0
+    assert report.reported_tokens is None and report.reserved_tokens == 0
+
+
+async def test_context_limit_is_distinct_and_not_retried(settings):
+    settings = settings.model_copy(
+        update={
+            "llm_provider": "deepseek",
+            "deepseek_api_key": SecretStr("fixture-only"),
+        }
+    )
+
+    def handler(request):
+        return httpx.Response(
+            400,
+            json={"error": {"code": "context_length_exceeded", "message": "private request body"}},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        gateway = ModelGateway(LiveModel(settings, http_async_client=client), settings)
+        with pytest.raises(PipelineFailure) as failure:
+            await gateway.generate("review", ReviewAssessment, {})
+    assert failure.value.error.kind == "context_limit"
+    assert failure.value.error.attempts == 1
+    assert "private request body" not in failure.value.error.message
 
 
 def test_deepseek_missing_key_does_not_use_openai_credential(settings):

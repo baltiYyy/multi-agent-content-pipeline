@@ -18,7 +18,14 @@ from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import AIMessage, SystemMessage
 from langchain_deepseek import ChatDeepSeek
 from langchain_openai import ChatOpenAI
-from openai import APIConnectionError, APIStatusError, APITimeoutError, RateLimitError
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    ContentFilterFinishReasonError,
+    LengthFinishReasonError,
+    RateLimitError,
+)
 from pydantic import BaseModel, Field, ValidationError
 from pydantic_core import PydanticCustomError
 
@@ -40,6 +47,12 @@ _COMPLETION_LIMITS = {
     "script_outline": 1400,
     "script_segment_timing": 640,
 }
+_REVIEW_OUTPUT_MAX = 7200
+_RECOVERY_OUTPUT_MAX = 12_000
+_COMPACT_RESPONSE = (
+    "上一响应被截断。按原 Schema 返回完整、紧凑的 JSON，省略重复说明。"
+    "保留全部必填字段及任务要求，必填数组无可选内容时返回空数组。"
+)
 _AGENT_FOR_TASK = {
     "search_plan": "topic",
     "script_outline": "script",
@@ -73,12 +86,14 @@ _DIAGNOSTIC_LOCATIONS = {
     "topic_source_ids": "source_ids",
     "topic_source_anchor": "source_ids.0",
     "shot_timing_repair": "duration_updates",
+    "unrelated_shots_changed": "shots",
 }
 _SAFE_FIELD_PARTS = set(
     "shots title visual dialogue duration_seconds total_duration_seconds shot_number bgm "
     "transition purpose exit_context factual_source_ids chapters continuity duration_weight "
     "goal dimensions score reason issues critical_issues suggestions overall_reason "
     "issue_locations issue_number scope shot_numbers chapter_numbers intents query kind "
+    "issue_grades severity prior_id verified_resolutions issue_id "
     "recommendation_reason heat_basis expected_heat core_idea source_ids "
     "target_audience hook ending tags description publishing_advice content_format "
     "duration_updates local_index via evidence score_note".split()
@@ -229,7 +244,103 @@ def completion_limit(role, payload):
         return min(12_000, 1100 + 34 * payload["topic"]["recommended_duration_seconds"])
     if role == "script_segment":
         return 800 + 30 * payload["duration_seconds"]
+    if role in {"review", "review_long"}:
+        script = payload.get("script") or {}
+        return min(
+            _REVIEW_OUTPUT_MAX,
+            _COMPLETION_LIMITS[role]
+            + 120 * len(script.get("shots", []))
+            + 80 * len(script.get("chapters", []))
+            + 220 * len(payload.get("prior_blockers", []))
+            + (260 if payload.get("review_scope") == "global_consistency" else 0),
+        )
     return _COMPLETION_LIMITS[role]
+
+
+class OutputTruncated(Exception):
+    """A provider signalled that this completion ended before it was complete."""
+
+
+def record_usage(entry, *, model, finish, response_characters, inputs, outputs, total, reasoning):
+    if total is None and type(inputs) is int and type(outputs) is int:
+        total = inputs + outputs
+    entry.update(
+        model=model,
+        finish_reason=finish,
+        response_characters=response_characters,
+        input_tokens=inputs,
+        output_tokens=outputs,
+        reasoning_tokens=reasoning if type(reasoning) is int and reasoning >= 0 else None,
+        total_tokens=total if type(total) is int and total >= 0 else None,
+    )
+
+
+def record_truncated_usage(entry, exc: LengthFinishReasonError):
+    completion = exc.completion
+    choice = next(
+        (choice for choice in completion.choices if choice.finish_reason == "length"), None
+    )
+    content = choice.message.content if choice else None
+    characters = len(content) if isinstance(content, str) else None
+    if choice and choice.message.tool_calls:
+        characters = (characters or 0) + sum(
+            len(call.function.arguments)
+            for call in choice.message.tool_calls
+            if call.type == "function"
+        )
+    usage = completion.usage
+    if usage is not None or entry["total_tokens"] is None:
+        details = usage.completion_tokens_details if usage else None
+        record_usage(
+            entry,
+            model=completion.model,
+            finish="length",
+            response_characters=characters,
+            inputs=usage.prompt_tokens if usage else None,
+            outputs=usage.completion_tokens if usage else None,
+            total=usage.total_tokens if usage else None,
+            reasoning=details.reasoning_tokens if details else None,
+        )
+    else:
+        entry["finish_reason"] = "length"
+
+
+def reply_characters(message: AIMessage) -> int | None:
+    parts = (
+        [message.content]
+        if isinstance(message.content, str)
+        else [
+            block if isinstance(block, str) else block.get("text", "") for block in message.content
+        ]
+    )
+    for call in message.tool_calls + message.invalid_tool_calls:
+        args = call.get("args")
+        if args is not None:
+            parts.append(args if isinstance(args, str) else json_data(args, compact=True))
+    return sum(len(part) for part in parts if isinstance(part, str)) if parts else None
+
+
+def is_context_limit(exc: APIStatusError) -> bool:
+    if exc.status_code not in {400, 413, 422}:
+        return False
+    if exc.code in {"context_length_exceeded", "context_window_exceeded", "prompt_too_long"}:
+        return True
+    body = exc.body
+    if isinstance(body, dict):
+        body = body.get("error", body)
+    if isinstance(body, dict):
+        body = body.get("message", "")
+    message = str(body)
+    lowered = message.lower()
+    return any(
+        term in lowered
+        for term in (
+            "maximum context length",
+            "context length exceeded",
+            "exceeds the context window",
+            "context window exceeded",
+        )
+    )
 
 
 def json_data(value: Any, *, compact: bool = False) -> str:
@@ -391,12 +502,20 @@ class ModelGateway:
         finally:
             self._calibration.reset(token)
 
-    async def _attempt(self, role, schema, payload, attempt, calls, entry, *, budget_role):
+    async def _attempt(
+        self, role, schema, payload, attempt, calls, entry, *, budget_role, headroom
+    ):
         budget = run_budget.get()
         metered = budget is not None and self.mode != "mock"
         reservation = None
         dispatched = False
-        limit = None
+        limit = completion_limit(role, payload) if self.mode != "mock" else None
+        if limit is not None and headroom:
+            ceiling = (
+                _REVIEW_OUTPUT_MAX if role in {"review", "review_long"} else (_RECOVERY_OUTPUT_MAX)
+            )
+            limit = max(limit, min(ceiling, limit + headroom))
+        entry["planned_output_token_limit"] = limit
         if metered:
             baseline = estimate_input(role, schema, payload)
             calibration = self._calibration.get() or TokenCalibration(self.history_directory)
@@ -413,12 +532,13 @@ class ModelGateway:
                 budget_role,
                 attempt,
                 estimate.tokens,
-                completion_limit(role, payload),
+                limit,
                 base_input_estimate=baseline,
                 input_estimate_basis=estimate.basis,
             )
             limit = reservation.output_limit
-            entry.update(output_token_limit=limit, reserved_tokens=reservation.tokens)
+            entry["reserved_tokens"] = reservation.tokens
+        entry["output_token_limit"] = limit
         start = perf_counter()
         token = output_limit.set(limit)
         try:
@@ -437,22 +557,24 @@ class ModelGateway:
                 raw = await self.backend.ainvoke(role, schema, payload)
             if isinstance(raw, ModelReply):
                 usage = raw.raw.usage_metadata or {}
-                total = usage.get("total_tokens")
-                inputs, outputs = usage.get("input_tokens"), usage.get("output_tokens")
-                reasoning = (usage.get("output_token_details") or {}).get("reasoning")
-                if total is None and type(inputs) is int and type(outputs) is int:
-                    total = inputs + outputs
-                entry.update(
+                record_usage(
+                    entry,
                     model=raw.raw.response_metadata.get("model_name"),
-                    finish_reason=raw.raw.response_metadata.get("finish_reason"),
-                    input_tokens=inputs,
-                    output_tokens=outputs,
-                    reasoning_tokens=reasoning
-                    if type(reasoning) is int and reasoning >= 0
-                    else None,
-                    total_tokens=total if type(total) is int and total >= 0 else None,
+                    finish=raw.raw.response_metadata.get("finish_reason"),
+                    response_characters=reply_characters(raw.raw),
+                    inputs=usage.get("input_tokens"),
+                    outputs=usage.get("output_tokens"),
+                    reasoning=(usage.get("output_token_details") or {}).get("reasoning"),
+                    total=usage.get("total_tokens"),
                 )
+                if isinstance(raw.parsing_error, LengthFinishReasonError):
+                    raise raw.parsing_error
+                if entry["finish_reason"] == "length":
+                    raise OutputTruncated
             return raw
+        except LengthFinishReasonError as exc:
+            record_truncated_usage(entry, exc)
+            raise OutputTruncated from None
         except BudgetExceeded as exc:
             entry["outcome"] = exc.error.kind
             raise
@@ -471,11 +593,14 @@ class ModelGateway:
         calls = model_calls.get()
         timing_draft = None
         retry_kind = None
+        headroom = 0
+        compact_output = False
         for attempt in range(1, self.settings.max_model_attempts + 1):
             entry = {
                 "agent": _AGENT_FOR_TASK.get(role, role),
                 "task": role,
                 "chapter_index": payload.get("chapter_index"),
+                "review_scope": payload.get("review_scope"),
                 "attempt": attempt,
                 "retry_kind": retry_kind,
                 "platform": current.get("platform"),
@@ -487,6 +612,13 @@ class ModelGateway:
                 "total_tokens": None,
                 "outcome": "interrupted",
             }
+            if role in {"review", "review_long"}:
+                script = current.get("script") or {}
+                entry.update(
+                    review_shots=len(script.get("shots", [])),
+                    review_chapters=len(script.get("chapters", [])),
+                    prior_blockers=len(current.get("prior_blockers", [])),
+                )
             raw = None
             try:
                 request_role, request_schema, request_payload = role, schema, current
@@ -506,6 +638,11 @@ class ModelGateway:
                     }
                     entry["repair"] = "duration_only"
                     entry["calibration_task"] = request_role
+                if compact_output:
+                    note = _COMPACT_RESPONSE
+                    if role in {"review", "review_long"}:
+                        note += "保留审核分级、全部阻断问题及依据，复审仍须引用当前稿。"
+                    request_payload = {**request_payload, "output_recovery": note}
                 raw = await self._attempt(
                     request_role,
                     request_schema,
@@ -514,6 +651,7 @@ class ModelGateway:
                     calls,
                     entry,
                     budget_role=role,
+                    headroom=headroom,
                 )
                 if isinstance(raw, ModelReply):
                     reply = raw
@@ -558,6 +696,15 @@ class ModelGateway:
                     )
                 entry["outcome"] = "ok"
                 return value, attempt
+            except OutputTruncated:
+                error_name = "finish_reason=length，单次输出达到长度限制"
+                kind, retryable = "output_truncated", True
+                if compact_output or (
+                    attempt + 1 == self.settings.max_model_attempts
+                    and entry["output_token_limit"] == entry["planned_output_token_limit"]
+                ):
+                    headroom += 700
+                compact_output = True
             except (ValidationError, OutputParserException) as exc:
                 error_name = type(exc).__name__
                 kind, retryable = "schema", True
@@ -582,19 +729,28 @@ class ModelGateway:
                 current["validation_feedback"] = f"请修正上一响应：{summary}。"
                 if role in {"review", "review_long"}:
                     current["validation_feedback"] += (
-                        "六维各出现一次，只填 dimension、score、reason，不添加额外键。"
+                        "六维只填 dimension、score、reason，各出现一次，不添加额外键。"
+                        "issue_grades 按 issues 逐项编号，核验结果填写已有 issue_id。"
                     )
             except (
                 APIConnectionError,
                 APITimeoutError,
                 RateLimitError,
                 httpx.TransportError,
+                TimeoutError,
             ) as exc:
                 error_name = type(exc).__name__
                 kind, retryable = "model", True
             except APIStatusError as exc:
                 error_name = f"{type(exc).__name__}, HTTP {exc.status_code}"
-                kind, retryable = "model", exc.status_code >= 500 or exc.status_code == 429
+                if is_context_limit(exc):
+                    error_name += "，模型上下文长度超限"
+                    kind, retryable = "context_limit", False
+                else:
+                    kind, retryable = "model", exc.status_code >= 500 or exc.status_code == 429
+            except ContentFilterFinishReasonError:
+                error_name = "服务商内容过滤"
+                kind, retryable = "model", False
             # Error messages deliberately omit provider bodies, headers and user data.
             entry["outcome"] = f"{kind}_error"
             if not retryable or attempt == self.settings.max_model_attempts:

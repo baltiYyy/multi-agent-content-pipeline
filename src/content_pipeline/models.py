@@ -14,6 +14,7 @@ from pydantic import (
     Field,
     HttpUrl,
     ModelWrapValidatorHandler,
+    StringConstraints,
     ValidationInfo,
     computed_field,
     field_serializer,
@@ -22,7 +23,7 @@ from pydantic import (
 from pydantic_core import PydanticCustomError
 from typing_extensions import TypedDict
 
-from .config import MIN_VIDEO_SECONDS
+from .config import MIN_VIDEO_SECONDS, BudgetPlan
 from .source_policy import Kind
 
 Platform = Literal["抖音", "小红书", "Bilibili"]
@@ -261,7 +262,8 @@ class ScriptSegment(ShotSequence):
 
     @model_validator(mode="after")
     def bounded_generated_chapter(self, info: ValidationInfo) -> ScriptSegment:
-        allowed = (info.context or {}).get("source_ids")
+        context = info.context or {}
+        allowed = context.get("source_ids")
         if allowed is not None and not set(self.factual_source_ids) <= set(allowed):
             raise PydanticCustomError("source_ids_invalid", "引用须来自本章 evidence 提供的来源 ID")
         if (
@@ -271,6 +273,19 @@ class ScriptSegment(ShotSequence):
             raise PydanticCustomError(
                 "chapter_text_limit", "单章镜头文字超过 10,000 字符，请精简画面和口播"
             )
+        if previous := context.get("previous_shots"):
+            first = context["first_previous_shot"]
+            editable = context["editable_shots"]
+            if len(self.shots) != len(previous) or any(
+                new.model_dump(exclude={"shot_number"}) != old.model_dump(exclude={"shot_number"})
+                for index, (old, new) in enumerate(zip(previous, self.shots, strict=True), first)
+                if index not in editable
+            ):
+                raise PydanticCustomError(
+                    "unrelated_shots_changed",
+                    "仅改动审核指定的原始镜头 {allowed}，保持镜头数量和其余镜头字段不变",
+                    {"allowed": ", ".join(map(str, sorted(editable)))},
+                )
         return self
 
 
@@ -319,9 +334,15 @@ class PartialScript(ScriptDraft):
     revision: int = Field(ge=1)
     target_duration_seconds: int = Field(ge=MIN_VIDEO_SECONDS)
     chapters: list[ScriptChapter] = Field(min_length=1)
+    planned_chapter_count: int | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def incomplete_prefix(self) -> PartialScript:
+        if (
+            self.planned_chapter_count is not None
+            and len(self.chapters) >= self.planned_chapter_count
+        ):
+            raise ValueError("未完成分镜的章节数量须小于计划")
         if self.total_duration_seconds >= self.target_duration_seconds:
             raise ValueError("未完成分镜的实际时长须小于目标")
         next_shot = 1
@@ -340,19 +361,60 @@ class ReviewDimension(Contract):
     reason: Text
 
 
+IssueSeverity = Literal["Critical", "Major", "Minor"]
+IssueKind = Literal["facts", "safety", "sources", "brief", "logic", "production", "style", "other"]
+
+
+class IssueGrade(Contract):
+    issue_number: int = Field(ge=1)
+    severity: IssueSeverity
+    kind: IssueKind
+    evidence: Annotated[str, StringConstraints(strip_whitespace=True, min_length=4, max_length=400)]
+    prior_id: str | None = None
+
+
+class IssueResolution(Contract):
+    issue_id: Text
+    evidence: Annotated[str, StringConstraints(strip_whitespace=True, min_length=6, max_length=400)]
+
+
 class ReviewAssessment(Contract):
     dimensions: list[ReviewDimension] = Field(min_length=6, max_length=6)
     issues: list[Text]
     critical_issues: list[Text] = Field(default_factory=list)
     suggestions: list[Text]
     overall_reason: Text
+    issue_grades: list[IssueGrade] | None = None
+    verified_resolutions: list[IssueResolution] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def all_dimensions(self) -> ReviewAssessment:
+    def all_dimensions(self, info: ValidationInfo) -> ReviewAssessment:
         if len({d.dimension for d in self.dimensions}) != 6:
             raise ValueError("审核维度必须完整且不可重复")
         if not set(self.critical_issues).issubset(self.issues):
             raise ValueError("严重问题必须逐字对应问题清单")
+        if self.issue_grades is not None:
+            numbers = [grade.issue_number for grade in self.issue_grades]
+            if sorted(numbers) != list(range(1, len(self.issues) + 1)):
+                raise ValueError("issue_grades 须与 issues 逐项对应，每个编号只出现一次")
+            for grade in self.issue_grades:
+                if (
+                    self.issues[grade.issue_number - 1] in self.critical_issues
+                    and grade.severity != "Critical"
+                ):
+                    raise ValueError("critical_issues 的等级必须为 Critical")
+        known = (info.context or {}).get("prior_issue_ids")
+        if self.issue_grades is None and self.issues and (info.context or {}).get("graded"):
+            raise ValueError("实际审核须用 issue_grades 对每个问题分级并提供证据")
+        resolved = [item.issue_id for item in self.verified_resolutions]
+        if len(set(resolved)) != len(resolved):
+            raise ValueError("同一问题只能提交一条核验结论")
+        if known is not None and not set(resolved).issubset(known):
+            raise ValueError("核验结论须引用本次提供的 prior_blockers ID")
+        if known is not None and any(
+            grade.prior_id and grade.prior_id not in known for grade in self.issue_grades or []
+        ):
+            raise ValueError("prior_id 须引用本次提供的 prior_blockers ID")
         return self
 
 
@@ -367,7 +429,21 @@ class LongReviewAssessment(ReviewAssessment):
     issue_locations: list[ReviewLocation] = Field(default_factory=list)
 
 
-class ReviewResult(ReviewAssessment):
+class TrackedIssue(Contract):
+    issue_id: Text
+    kind: IssueKind
+    severity: IssueSeverity
+    description: Text
+    evidence: str = ""
+    first_revision: int = Field(ge=1)
+    state: Literal["OPEN", "RESOLVED", "REGRESSED"]
+    blocking: bool
+    locations: list[ReviewLocation] = Field(default_factory=list)
+    match_scope: list[str] = Field(default_factory=list)
+    deterministic: bool = False
+
+
+class ReviewResult(LongReviewAssessment):
     run_id: Text
     schema_version: Literal["1.0"] = "1.0"
     created_at: datetime = Field(default_factory=utc_now)
@@ -376,7 +452,8 @@ class ReviewResult(ReviewAssessment):
     status: Literal["PASS", "REJECT"]
     rule_issues: list[str]
     evaluation_mode: Literal["mock", "real"]
-    issue_locations: list[ReviewLocation] = Field(default_factory=list)
+    issue_changes: list[TrackedIssue] = Field(default_factory=list)
+    graded: bool = False
 
 
 class PlatformDraft(Contract):
@@ -443,11 +520,12 @@ class RejectedCandidate(Contract):
 
 
 ReviewStop = Literal["review_limit", "review_stalled"]
+ExecutionFailure = Literal["model", "schema", "tool", "output_truncated", "context_limit"]
 
 
 class ErrorInfo(Contract):
     node: Text
-    kind: Literal["model", "schema", "tool", "human_limit"] | ReviewStop | BudgetKind
+    kind: ExecutionFailure | Literal["human_limit"] | ReviewStop | BudgetKind
     message: Text
     attempts: int = Field(ge=0)
     created_at: datetime = Field(default_factory=utc_now)
@@ -506,6 +584,7 @@ class BudgetReport(Contract):
     max_seconds: float = Field(gt=0)
     recommended_tokens: int | None = Field(default=None, gt=0)
     recommended_seconds: float | None = Field(default=None, gt=0)
+    recommendation: BudgetPlan | None = None
     max_search_calls: int = Field(gt=0)
     max_review_attempts: int = Field(gt=0)
     recommended_review_attempts: int | None = Field(default=None, gt=0)
@@ -520,6 +599,37 @@ class BudgetReport(Contract):
     search_calls: int = Field(ge=0)
     elapsed_seconds: float = Field(ge=0)
     termination: BudgetKind | None = None
+
+
+ScriptApproval = Literal["APPROVED", "NOT_APPROVED", "UNREVIEWED"]
+BudgetStop = Literal["token_preflight", "token_reported_over_limit", "time_exhausted"]
+DeliveryStep = Literal["search_plan", "search", "topic", "script", "review", "distribution"]
+
+
+class DraftDelivery(Contract):
+    revision: int = Field(ge=1)
+    review_status: ScriptApproval
+    review_attempt: int | None = Field(default=None, ge=1)
+
+
+class BudgetDelivery(Contract):
+    status: Literal["INCOMPLETE"] = "INCOMPLETE"
+    reason: BudgetStop | ExecutionFailure | Literal["budget_search"]
+    node: Text
+    completed: list[DeliveryStep]
+    unfinished: list[DeliveryStep]
+    target_duration_seconds: int = Field(ge=MIN_VIDEO_SECONDS)
+    reported_tokens: int | None = Field(default=None, ge=0)
+    remaining_tokens: int | None = Field(default=None, ge=0)
+    draft: DraftDelivery | None = None
+    best_candidate: RejectedCandidate | None = None
+    partial_revision: int | None = Field(default=None, ge=1)
+    partial_review_status: Literal["UNREVIEWED"] | None = None
+    completed_chapters: list[int] = Field(default_factory=list)
+    unfinished_chapters: list[int] = Field(default_factory=list)
+    chapter_count_estimated: bool = False
+    completed_platforms: list[Platform]
+    unfinished_platforms: list[Platform]
 
 
 class TraceEvent(Contract):

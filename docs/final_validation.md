@@ -46,7 +46,7 @@
 | 真实结果机械检查 | 同源对照、最终复测和浏览器下载均通过 12/12 项 |
 | 依赖、格式与凭据 | pip check、Ruff 通过，原基线散列一致，密钥检查未发现明文匹配 |
 
-测试证据见 [CLI 回归摘要](../reports/cli_validation.json)、[最终真实运行检查](../reports/final_optimization_checks.json)、[浏览器运行检查](../reports/streamlit_real_checks.json) 和 [浏览器交互记录](../reports/streamlit_browser_validation.json)。[控制台截图](assets/dashboard.png) 使用优化后成功运行的历史记录。
+当时的真实运行与页面交互记录保留在报告目录。当前控制台截图另见 README 的项目界面。[最终真实运行检查](../reports/final_optimization_checks.json) · [浏览器运行检查](../reports/streamlit_real_checks.json) · [浏览器交互记录](../reports/streamlit_browser_validation.json) · [当前项目界面](../README.md#项目界面)
 
 ### 工程整理
 

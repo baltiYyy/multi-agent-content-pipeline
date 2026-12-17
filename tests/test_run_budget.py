@@ -15,7 +15,7 @@ from content_pipeline.models import ContentRequest
 from content_pipeline.run_data import load_run, public_state
 from content_pipeline.runtime import ModelReply, json_data
 from content_pipeline.workflow import ContentPipeline
-from scripts.replay_run_budgets import replay
+from scripts.replay_run_budgets import replay, schema_retry_usage
 
 
 class MeteredModel(MockModel):
@@ -40,20 +40,19 @@ class MeteredModel(MockModel):
 @pytest.mark.parametrize(
     "duration,tokens,seconds",
     [
-        (15, 67_500, 210),
-        (60, 90_000, 300),
-        (61, 90_500, 302),
-        (90, 105_000, 360),
-        (91, 105_500, 362),
-        (120, 120_000, 420),
-        (180, 150_000, 540),
-        (300, 210_000, 780),
-        (600, 360_000, 1380),
-        (900, 510_000, 1980),
-        (1800, 960_000, 3780),
+        (15, 99_500, 353),
+        (60, 99_500, 353),
+        (90, 99_500, 353),
+        (91, 118_500, 383),
+        (120, 118_500, 383),
+        (180, 127_500, 401),
+        (300, 162_500, 485),
+        (600, 363_500, 926),
+        (900, 458_500, 1130),
+        (1800, 859_500, 1994),
     ],
 )
-def test_continuous_budget_values(settings, duration, tokens, seconds):
+def test_chapter_budget_values(settings, duration, tokens, seconds):
     report = RunBudget(settings, duration_seconds=duration).report()
     assert (report.max_tokens, report.max_seconds) == (tokens, seconds)
     assert (report.recommended_tokens, report.recommended_seconds) == (tokens, seconds)
@@ -86,17 +85,34 @@ async def test_cli_overrides_environment_but_keeps_configured_recommendation(mon
     budget = load_run(output.read_bytes())["execution"]["budget"]
     assert (budget["max_tokens"], budget["max_seconds"]) == (95_000, 380)
     assert (budget["recommended_tokens"], budget["recommended_seconds"]) == (110_000, 450)
+    assert budget["recommendation"]["method"] == "legacy_linear"
 
 
 def test_budget_remains_finite_and_reports_configured_video_limit(settings):
     with pytest.raises(ValidationError):
         Settings(_env_file=None, max_run_seconds=float("inf"))
     with pytest.raises(ValidationError):
-        Settings(_env_file=None, run_budget_formula={"tokens_per_video_second": 0})
+        Settings(_env_file=None, run_budget_formula={"tokens": {"segment": 0}})
     for duration in range(15, 1800):
         first, second = map(settings.recommended_budget, (duration, duration + 1))
-        assert 0 <= second.tokens - first.tokens <= 500
-        assert 0 <= second.seconds - first.seconds <= 2
+        assert second.tokens >= first.tokens
+        assert second.seconds >= first.seconds
+
+
+def test_stage_configuration_uses_platforms_and_preserves_partial_time_defaults(settings):
+    settings = Settings(
+        _env_file=None,
+        run_budget_formula={"seconds": {"platform": 30}, "tokens": {"platform": 3000}},
+    )
+    one = settings.recommended_budget(600, 1)
+    three = settings.recommended_budget(600, 3)
+    assert three.tokens - one.tokens == 6000
+    assert three.seconds - one.seconds == 60
+    assert one.plan.estimated_chapters == 10 and one.plan.estimated_outline_batches == 2
+    assert one.plan.estimated_review_windows == 4 and one.plan.extrapolated
+    assert one.plan.seconds_by_stage["fixed"] == 150
+    assert sum(one.plan.tokens_by_stage.values()) == one.tokens
+    assert sum(one.plan.seconds_by_stage.values()) == one.seconds
 
 
 async def test_budget_replay_distinguishes_charges_from_reservations(settings):
@@ -119,9 +135,21 @@ async def test_budget_replay_distinguishes_charges_from_reservations(settings):
     new = await replay(settings, 60, [call], block=block)
     assert old["result"] == "blocked" and old["remaining_tokens"] == 5233
     assert old["token_block"]["required_tokens"] == 5243
-    assert new["result"] == "recorded_calls_fit" and new["remaining_tokens"] == 50233
+    assert new["result"] == "recorded_calls_fit" and new["remaining_tokens"] == 59733
     assert new["next_request_reserved"] == 7087
     assert new["reported_tokens"] == old["reported_tokens"] == 39767
+
+
+def test_schema_retry_budget_audit_uses_cause_and_attempt_sequence():
+    calls = [
+        {"task": "review", "attempt": 1, "outcome": "schema_error", "total_tokens": 2_000},
+        {"task": "review", "attempt": 2, "outcome": "ok", "total_tokens": 3_000},
+        {"task": "review", "attempt": 1, "outcome": "model_error", "total_tokens": None},
+        {"task": "review", "attempt": 2, "outcome": "ok", "total_tokens": 4_000},
+        {"task": "script", "attempt": 2, "retry_kind": "schema", "total_tokens": 5_000},
+    ]
+    totals = schema_retry_usage(calls)
+    assert totals["calls"] == 2 and totals["total_tokens"] == 8_000
 
 
 async def test_180_second_budget_allows_segments_without_extra_calls(settings, monkeypatch):
@@ -149,6 +177,9 @@ async def test_180_second_budget_allows_segments_without_extra_calls(settings, m
     assert blocked["distribution"] is None and not blocked["scripts"]
     record = load_run(json_data(public_state(blocked)).encode())
     partial = record["partial_script"]
+    assert record["delivery"]["completed_chapters"] == [1, 2]
+    assert record["delivery"]["unfinished_chapters"] == [3]
+    assert not record["delivery"]["chapter_count_estimated"]
     assert partial["status"] == "INCOMPLETE" and len(partial["chapters"]) == 2
     assert partial["total_duration_seconds"] < partial["target_duration_seconds"] == 180
     stopped = blocked["execution"]["budget"]
@@ -189,8 +220,8 @@ async def test_resume_keeps_chosen_long_budget(settings):
     resumed = await pipeline.resume(initial["run_id"], {"action": "approve", "reviewer": "QA"})
     assert resumed["status"] == "succeeded"
     limits = resumed["execution"]["budget"]
-    assert (limits["max_tokens"], limits["max_seconds"]) == (150_000, 200)
-    assert limits["recommended_seconds"] == 540
+    assert (limits["max_tokens"], limits["max_seconds"]) == (127_500, 200)
+    assert limits["recommended_seconds"] == 401
     assert limits["elapsed_seconds"] >= initial_limits["elapsed_seconds"]
 
 
@@ -225,6 +256,11 @@ async def test_budget_blocked_second_review_keeps_rejected_candidate_and_new_dra
     assert budget["token_block"]["node"] == "review"
     assert budget["token_block"]["required_tokens"] > budget["remaining_tokens"]
     record = load_run(json_data(public_state(state)).encode())
+    assert record["delivery"]["draft"] == {
+        "revision": 2,
+        "review_status": "UNREVIEWED",
+        "review_attempt": None,
+    }
     bundle = candidate_files(record)
     candidate = json.loads(bundle["candidate_NOT_APPROVED.json"])
     assert candidate["script"]["revision"] == candidate["review"]["attempt"] == 1

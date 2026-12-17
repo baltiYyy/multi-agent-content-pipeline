@@ -26,30 +26,20 @@ class Finding:
     figures: tuple[str, ...]
 
 
-def findings(review: ReviewResult, script: ScriptResult, *, serious_only: bool) -> set[Finding]:
-    serious = set(review.critical_issues)
-    # These deterministic source violations block factual verification too.
-    serious.update(issue for issue in review.rule_issues if "来源" in issue)
-    result = set()
-    for number, issue in enumerate(review.issues, 1):
-        if serious_only and issue not in serious:
-            continue
-        locations = [loc for loc in review.issue_locations if loc.issue_number == number]
-        wording = unicodedata.normalize("NFKC", issue).casefold()
-        scope = finding_scope(locations, script, wording)
-        if scope and scope != ("global",):
-            wording = _SHOT.sub("", _CHAPTER.sub("", wording))
-        figures = tuple(re.findall(r"\d+(?:\.\d+)?%?", wording))
-        for pattern, canonical in _PARAPHRASES.items():
-            wording = re.sub(pattern, canonical, wording)
-        compact = "".join(char for char in wording if char.isalnum())
-        result.add(Finding(compact, scope, figures))
-    return result
+def fingerprint(description: str, scope: tuple[str, ...]) -> Finding:
+    wording = unicodedata.normalize("NFKC", description).casefold()
+    if scope and scope != ("global",):
+        wording = _SHOT.sub("", _CHAPTER.sub("", wording))
+    figures = tuple(re.findall(r"\d+(?:\.\d+)?%?", wording))
+    for pattern, canonical in _PARAPHRASES.items():
+        wording = re.sub(pattern, canonical, wording)
+    return Finding("".join(char for char in wording if char.isalnum()), scope, figures)
 
 
 def finding_scope(
     locations: list[ReviewLocation], script: ScriptResult, wording: str
 ) -> tuple[str, ...]:
+    wording = unicodedata.normalize("NFKC", wording).casefold()
     if any(loc.scope == "global" for loc in locations):
         return ("global",)
     chapters = {n for loc in locations for n in loc.chapter_numbers}
@@ -89,34 +79,15 @@ def same_finding(left: Finding, right: Finding) -> bool:
     return SequenceMatcher(None, left.text, right.text, autojunk=False).ratio() >= threshold
 
 
-def review_stalled(
-    previous: ReviewResult,
-    previous_script: ScriptResult,
-    current: ReviewResult,
-    current_script: ScriptResult,
-) -> bool:
-    if previous.status != "REJECT" or current.status != "REJECT":
-        return False
-    before = findings(previous, previous_script, serious_only=True)
-    after = findings(current, current_script, serious_only=True)
-    if not before or len(before) != len(after):
-        return False
-    # Ambiguous matches can hide a change of topic. Require a unique match in both directions.
-    for source, target in ((before, after), (after, before)):
-        if any(sum(same_finding(issue, other) for other in target) != 1 for issue in source):
-            return False
-
-    before_all = findings(previous, previous_script, serious_only=False)
-    after_all = findings(current, current_script, serious_only=False)
-    if len(after_all) < len(before_all) or any(
-        not any(same_finding(issue, other) for other in after_all) for issue in before_all
-    ):
-        return False
-    old_scores = {item.dimension: item.score for item in previous.dimensions}
-    new_scores = {item.dimension: item.score for item in current.dimensions}
-    # A better facts score or an improvement without any regression permits another pass.
-    improved = new_scores["facts_safety"] > old_scores["facts_safety"] or (
-        new_scores != old_scores
-        and all(new_scores[key] >= score for key, score in old_scores.items())
-    )
-    return not improved
+def review_stalled(previous: ReviewResult, current: ReviewResult) -> bool:
+    before = {
+        issue.issue_id: issue.severity
+        for issue in previous.issue_changes
+        if issue.blocking and issue.state != "RESOLVED"
+    }
+    after = {
+        issue.issue_id: issue.severity
+        for issue in current.issue_changes
+        if issue.blocking and issue.state != "RESOLVED"
+    }
+    return bool(before) and before == after

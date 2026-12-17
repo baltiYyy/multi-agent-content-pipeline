@@ -1,9 +1,7 @@
 """Business decisions live here; routing and counters live in workflow.py."""
 
 import asyncio
-import re
 from collections.abc import Callable
-from math import ceil
 
 from .budget import BudgetExceeded
 from .config import Settings
@@ -15,13 +13,13 @@ from .models import (
     DistributionResult,
     ErrorInfo,
     IntentSearchResult,
+    IssueResolution,
     LongReviewAssessment,
     PartialScript,
     Platform,
     PlatformDraft,
     PlatformPlan,
     RejectedCandidate,
-    ReviewAssessment,
     ReviewLocation,
     ReviewResult,
     ScriptChapter,
@@ -36,15 +34,20 @@ from .models import (
     TopicDraft,
     TopicResult,
     TraceEvent,
+    TrackedIssue,
     utc_now,
 )
+from .planning import (
+    OUTLINE_BATCH_CHAPTERS,
+    REVIEW_WINDOW_CHARACTERS,
+    REVIEW_WINDOW_SECONDS,
+    REVIEW_WINDOW_THRESHOLD_SECONDS,
+    chapter_count,
+)
 from .retrieval import rank_sources
+from .review_issues import blocker_locations, prior_blockers, prior_issue_payload, track_issues
 from .runtime import PipelineFailure, StructuredModel
 from .search import SearchService
-
-OUTLINE_BATCH_CHAPTERS = 8
-REVIEW_WINDOW_SECONDS = 300
-REVIEW_WINDOW_CHARACTERS = 24_000
 
 
 def allocate_chapter_seconds(total: int, chapters: list[ChapterOutline]) -> list[int]:
@@ -281,17 +284,19 @@ class ScriptAgent:
         if feedback is not None:
             payload["review_feedback"] = {
                 "issues": list(dict.fromkeys(feedback.issues)),
-                "suggestions": [
-                    text
-                    for text in dict.fromkeys(feedback.suggestions)
-                    if text not in feedback.issues
-                ],
+                "blockers": prior_issue_payload(
+                    [
+                        item
+                        for item in feedback.issue_changes
+                        if item.blocking and item.state != "RESOLVED"
+                    ]
+                ),
             }
         if human_feedback:
             payload["human_feedback"] = human_feedback
         target = topic.recommended_duration_seconds
         chapters, continuity = [], ""
-        if target > 90:
+        if chapter_count(target):
             draft, chapters, continuity, attempts = await self._long_script(
                 payload,
                 target,
@@ -353,7 +358,7 @@ class ScriptAgent:
         return ScriptOutline(chapters=chapters, continuity=continuity), attempts
 
     async def _long_script(self, payload, target, previous, feedback, revision, on_chapter):
-        count = ceil(target / 60)
+        count = chapter_count(target)
         shared = {key: value for key, value in payload.items() if key != "evidence"}
         evidence, topic = payload["evidence"], shared["topic"]
         focus = revision_scope(previous, feedback) if previous is not None else None
@@ -417,6 +422,16 @@ class ScriptAgent:
                     query += " " + " ".join(s.dialogue for s in prior_shots)
                 if focus is not None:
                     segment_payload["review_feedback"] = {"issues": focus[index]}
+                    if feedback is not None and feedback.graded:
+                        segment_payload["review_feedback"]["blockers"] = prior_issue_payload(
+                            [
+                                item
+                                for item in feedback.issue_changes
+                                if item.blocking
+                                and item.state != "RESOLVED"
+                                and item.description in focus[index]
+                            ]
+                        )
                     query += " " + " ".join(focus[index])
                     segment_payload["next_entry"] = (
                         previous.shots[previous.chapters[index].first_shot - 1].dialogue
@@ -424,14 +439,32 @@ class ScriptAgent:
                         else ""
                     )
                 segment_payload["evidence"] = bounded_evidence(evidence, query, 750)
+                target_issues = segment_payload.get("review_feedback", {}).get("blockers", [])
+                editable_shots = {
+                    number
+                    for issue in target_issues
+                    for loc in issue["locations"]
+                    for number in loc["shot_numbers"]
+                }
+                validation = {"target_duration_seconds": seconds, "source_ids": topic["source_ids"]}
+                if (
+                    focus is not None
+                    and target_issues
+                    and all(
+                        any(loc["shot_numbers"] for loc in issue["locations"])
+                        for issue in target_issues
+                    )
+                ):
+                    validation.update(
+                        previous_shots=prior_shots,
+                        first_previous_shot=previous.chapters[index - 1].first_shot,
+                        editable_shots=editable_shots,
+                    )
                 segment, used = await self.model.generate(
                     "script_segment",
                     ScriptSegment,
                     segment_payload,
-                    validation_context={
-                        "target_duration_seconds": seconds,
-                        "source_ids": topic["source_ids"],
-                    },
+                    validation_context=validation,
                 )
                 attempts += used
                 updated_shots = segment.shots
@@ -465,6 +498,7 @@ class ScriptAgent:
                         revision=revision,
                         target_duration_seconds=target,
                         chapters=chapters,
+                        planned_chapter_count=count,
                     )
                 )
         draft = ScriptDraft(
@@ -507,30 +541,9 @@ def check_script_rules(script: ScriptResult, topic: TopicResult, settings: Setti
     return issues
 
 
-def review_locations(assessment: ReviewAssessment, script: ScriptResult, rules: list[str]):
-    locations = []
-    for location in getattr(assessment, "issue_locations", []):
-        if (
-            location.issue_number <= len(assessment.issues)
-            and all(n <= len(script.shots) for n in location.shot_numbers)
-            and all(n <= len(script.chapters) for n in location.chapter_numbers)
-        ):
-            locations.append(location)
-    if script.chapters:
-        for number, issue in enumerate(rules, len(assessment.issues) + 1):
-            shot = re.match(r"镜头(\d+)口播过密", issue)
-            if shot:
-                locations.append(
-                    ReviewLocation(issue_number=number, scope="local", shot_numbers=[int(shot[1])])
-                )
-            else:
-                locations.append(ReviewLocation(issue_number=number, scope="global"))
-    return locations
-
-
 def uses_review_windows(script: ScriptResult, shots: list[dict]) -> bool:
     return bool(script.chapters) and (
-        script.total_duration_seconds > REVIEW_WINDOW_SECONDS
+        script.total_duration_seconds > REVIEW_WINDOW_THRESHOLD_SECONDS
         or sum(shot_review_size(shot) for shot in shots) > REVIEW_WINDOW_CHARACTERS
     )
 
@@ -544,7 +557,8 @@ def review_windows(shots: list[dict]):
     for shot in shots:
         duration, size = shot["duration_seconds"], shot_review_size(shot)
         if window and (
-            seconds + duration > 180 or characters + size > REVIEW_WINDOW_CHARACTERS // 2
+            seconds + duration > REVIEW_WINDOW_SECONDS
+            or characters + size > REVIEW_WINDOW_CHARACTERS // 2
         ):
             yield window
             window, seconds, characters = [], 0, 0
@@ -573,24 +587,21 @@ def chapter_overview(script: ScriptResult) -> list[dict]:
     ]
 
 
-def merge_window_reviews(assessments, threshold: int) -> LongReviewAssessment:
+def merge_window_reviews(assessments, required_checks) -> LongReviewAssessment:
     dimensions, issues, critical, suggestions, locations = {}, [], [], [], []
-    for assessment, chapter_scope, shot_scope in assessments:
+    grades, verifications = [], {}
+    for window, (assessment, chapter_scope, shot_scope) in enumerate(assessments):
         for dimension in assessment.dimensions:
             current = dimensions.get(dimension.dimension)
             if current is None or dimension.score < current.score:
                 dimensions[dimension.dimension] = dimension
-        findings = list(assessment.issues)
-        if not findings:
-            findings = [
-                f"{item.dimension}：{item.reason}"
-                for item in assessment.dimensions
-                if item.score < threshold
-            ]
-        for number, issue in enumerate(findings, 1):
+        grade_by_number = {grade.issue_number: grade for grade in assessment.issue_grades or []}
+        for number, issue in enumerate(assessment.issues, 1):
             issues.append(issue)
             if issue in assessment.critical_issues:
                 critical.append(issue)
+            if grade := grade_by_number.get(number):
+                grades.append(grade.model_copy(update={"issue_number": len(issues)}))
             matches = [
                 item
                 for item in assessment.issue_locations
@@ -616,12 +627,22 @@ def merge_window_reviews(assessments, threshold: int) -> LongReviewAssessment:
             else:
                 locations.append(ReviewLocation(issue_number=len(issues), scope="global"))
         suggestions.extend(assessment.suggestions)
+        for check in assessment.verified_resolutions:
+            if window in required_checks.get(check.issue_id, set()):
+                verifications.setdefault(check.issue_id, {})[window] = check.evidence
+    resolved = [
+        IssueResolution(issue_id=key, evidence="；".join(checks.values()))
+        for key, checks in verifications.items()
+        if required_checks[key].issubset(checks)
+    ]
     return LongReviewAssessment(
         dimensions=list(dimensions.values()),
         issues=issues,
         critical_issues=critical,
         suggestions=list(dict.fromkeys(suggestions)),
         issue_locations=locations,
+        issue_grades=grades if len(grades) == len(issues) else None,
+        verified_resolutions=resolved,
         overall_reason=f"已汇总 {len(assessments) - 1} 个审核窗口和一次全片一致性检查。",
     )
 
@@ -638,12 +659,16 @@ def best_rejected_candidate(
 
     def priority(review):
         scores = {dimension.dimension: dimension.score for dimension in review.dimensions}
+        open_issues = [
+            item for item in review.issue_changes if item.blocking and item.state != "RESOLVED"
+        ]
         return (
             not review.critical_issues
             and not review.rule_issues
             and scores["facts_safety"] >= threshold,
             scores["facts_safety"],
             -len(set(review.critical_issues + review.rule_issues)),
+            -sum(item.kind in {"facts", "safety", "sources"} for item in open_issues),
             -len(set(review.issues)),
             sum(scores[key] for key in ("relevance", "structure", "logic", "pacing", "audience")),
             -review.attempt,
@@ -665,7 +690,28 @@ class ReviewAgent:
     def __init__(self, model: StructuredModel, settings: Settings):
         self.model, self.settings = model, settings
 
-    async def run(self, brief: str, topic: TopicResult, script: ScriptResult, attempt: int):
+    async def _assess(self, role, request, prior):
+        return await self.model.generate(
+            role,
+            LongReviewAssessment,
+            {**request, "prior_blockers": prior_issue_payload(prior)},
+            validation_context={
+                "prior_issue_ids": {issue.issue_id for issue in prior},
+                "graded": self.settings.llm_mode == "real",
+            },
+        )
+
+    async def run(
+        self,
+        brief: str,
+        topic: TopicResult,
+        script: ScriptResult,
+        attempt: int,
+        *,
+        history: list[ReviewResult] | None = None,
+    ):
+        history = history or []
+        prior = blocker_locations(prior_blockers(history), script)
         rules = check_script_rules(script, topic, self.settings)
         current_script = script_context(script)
         # Matching metadata is already in topic; discrepant values are still material to Review.
@@ -711,38 +757,56 @@ class ReviewAgent:
             "threshold": self.settings.review_min_score,
         }
         if uses_review_windows(script, current_script["shots"]):
-            assessment, attempts = await self._review_windows(request, script, evidence)
+            assessment, attempts = await self._review_windows(request, script, evidence, prior)
         else:
-            assessment, attempts = await self.model.generate(
+            assessment, attempts = await self._assess(
                 "review_long" if script.chapters else "review",
-                LongReviewAssessment if script.chapters else ReviewAssessment,
                 request,
+                prior,
             )
-        issues = assessment.issues + rules
-        suggestions = list(assessment.suggestions) + rules
-        low_scores = [
-            d.dimension for d in assessment.dimensions if d.score < self.settings.review_min_score
+        tracked = track_issues(
+            assessment,
+            rules,
+            script,
+            history,
+            self.settings.review_min_score,
+            require_resolution_quote=self.settings.llm_mode == "real",
+        )
+        active = [item for item in tracked if item.state != "RESOLVED"]
+        blockers = [item for item in active if item.blocking]
+        suggestions = list(
+            dict.fromkeys(
+                [
+                    *assessment.suggestions,
+                    *(item.description for item in active if not item.blocking),
+                ]
+            )
+        )
+        locations = [
+            loc.model_copy(update={"issue_number": number})
+            for number, item in enumerate(blockers, 1)
+            for loc in item.locations
         ]
-        if low_scores and not suggestions:
-            suggestions.append("改善以下低分维度并补充具体说明：" + ", ".join(low_scores))
-        # Suggestions can be advisory on an otherwise valid script. Block on actual
-        # issues, deterministic violations or a score below the configured threshold.
-        rejected = bool(issues or low_scores)
         return ReviewResult(
-            **assessment.model_dump(exclude={"issues", "suggestions", "issue_locations"}),
-            issues=issues,
+            dimensions=assessment.dimensions,
+            overall_reason=assessment.overall_reason,
+            issues=[item.description for item in blockers],
+            critical_issues=[item.description for item in blockers if item.severity == "Critical"],
             suggestions=suggestions,
             rule_issues=rules,
             run_id=script.run_id,
             attempt=attempt,
             script_revision=script.revision,
-            status="REJECT" if rejected else "PASS",
+            status="REJECT" if blockers else "PASS",
             evaluation_mode=self.model.mode,
-            issue_locations=review_locations(assessment, script, rules),
+            issue_locations=locations,
+            issue_changes=tracked,
+            graded=assessment.issue_grades is not None,
         ), attempts
 
-    async def _review_windows(self, request, script, full_evidence):
+    async def _review_windows(self, request, script, full_evidence, prior: list[TrackedIssue]):
         assessments, attempts = [], 0
+        required_checks = {issue.issue_id: set() for issue in prior}
         chapters = request["script"]["chapters"]
         for window in review_windows(request["script"]["shots"]):
             first, last = window[0]["shot_number"], window[-1]["shot_number"]
@@ -751,6 +815,25 @@ class ReviewAgent:
                 for index, chapter in enumerate(chapters, 1)
                 if first <= chapter["last_shot"] and last >= chapter["first_shot"]
             ]
+            checklist = []
+            for issue in prior:
+                # Check precise shot locations in their corresponding windows.
+                # Chapter-level observations can span more than one window.
+                matched = {
+                    int(ref.split(":", 1)[1].split("/", 1)[0])
+                    for ref in issue.match_scope
+                    if ref.startswith("chapter:")
+                }
+                shots = {number for loc in issue.locations for number in loc.shot_numbers}
+                if shots:
+                    in_window = any(first <= number <= last for number in shots)
+                else:
+                    in_window = bool(matched.intersection(scope)) or (
+                        not matched and issue.kind in {"facts", "sources", "safety", "other"}
+                    )
+                if in_window:
+                    required_checks[issue.issue_id].add(len(assessments))
+                    checklist.append(issue)
             subscript = {
                 "revision": script.revision,
                 "shots": window,
@@ -758,9 +841,8 @@ class ReviewAgent:
                 "continuity": script.continuity,
             }
             query = " ".join(f"{shot['dialogue']} {shot['visual']}" for shot in window)
-            assessment, used = await self.model.generate(
+            assessment, used = await self._assess(
                 "review_long",
-                LongReviewAssessment,
                 {
                     **request,
                     "script": subscript,
@@ -768,6 +850,7 @@ class ReviewAgent:
                     "rule_issues": [],
                     "review_scope": "window",
                 },
+                checklist,
             )
             assessments.append((assessment, scope, range(first, last + 1)))
             attempts += used
@@ -778,9 +861,11 @@ class ReviewAgent:
             "ending": script.ending[:180],
             "chapters": chapter_overview(script),
         }
-        assessment, used = await self.model.generate(
+        global_checks = [issue for issue in prior if not required_checks[issue.issue_id]]
+        for issue in global_checks:
+            required_checks[issue.issue_id].add(len(assessments))
+        assessment, used = await self._assess(
             "review_long",
-            LongReviewAssessment,
             {
                 **request,
                 "script": overview,
@@ -788,9 +873,10 @@ class ReviewAgent:
                 "rule_issues": [],
                 "review_scope": "global_consistency",
             },
+            global_checks,
         )
         assessments.append((assessment, [], range(1, len(script.shots) + 1)))
-        return merge_window_reviews(assessments, self.settings.review_min_score), attempts + used
+        return merge_window_reviews(assessments, required_checks), attempts + used
 
 
 class DistributionAgent:

@@ -129,7 +129,7 @@ async def test_schema_feedback_retries_invalid_script(settings):
     assert next(e for e in state["events"] if e.node == "script").attempts == 2
 
 
-@pytest.mark.parametrize("status_code,expected_attempts", [(401, 1), (429, 2), (500, 2)])
+@pytest.mark.parametrize("status_code,expected_attempts", [(401, 1), (402, 1), (429, 2), (500, 2)])
 async def test_real_search_http_error_policy(settings, status_code, expected_attempts):
     from pydantic import SecretStr
 
@@ -236,8 +236,9 @@ async def test_live_model_structured_adapter_without_api(monkeypatch, settings):
             assert kwargs["max_retries"] == 0
             assert kwargs["timeout"] == settings.timeout_seconds
 
-        def with_structured_output(self, schema, method, include_raw):
+        def with_structured_output(self, schema, method, include_raw, max_tokens):
             assert schema is TopicDraft and method == "json_schema" and include_raw
+            assert max_tokens == 1800
             return RunnableLambda(
                 lambda _: {
                     "parsed": schema.model_validate(output),

@@ -7,7 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from time import perf_counter
 
-from .config import Settings
+from .config import BudgetPlan, Settings
 from .models import BudgetKind, BudgetReport, ErrorInfo, TokenBudgetBlock
 
 BudgetPreview = Callable[[BudgetReport, str, int], None]
@@ -42,12 +42,13 @@ class RunBudget:
         prior: dict | None = None,
         *,
         duration_seconds: int = 60,
+        platform_count: int = 3,
         preview: BudgetPreview | None = None,
     ):
         self.settings = settings
         self.preview = preview
         if prior is None:
-            recommended = settings.recommended_budget(duration_seconds)
+            recommended = settings.recommended_budget(duration_seconds, platform_count)
             effective = settings.effective_budget(recommended)
             self.max_tokens = effective.tokens
             self.max_seconds = effective.seconds
@@ -55,6 +56,7 @@ class RunBudget:
             self.recommended_seconds = recommended.seconds
             self.max_review_attempts = effective.review_attempts
             self.recommended_review_attempts = recommended.review_attempts
+            self.recommendation = recommended.plan
         else:
             self.max_tokens = prior["max_tokens"]
             self.max_seconds = prior["max_seconds"]
@@ -62,6 +64,11 @@ class RunBudget:
             self.recommended_seconds = prior.get("recommended_seconds")
             self.max_review_attempts = prior["max_review_attempts"]
             self.recommended_review_attempts = prior.get("recommended_review_attempts")
+            self.recommendation = (
+                BudgetPlan.model_validate(prior["recommendation"])
+                if prior.get("recommendation")
+                else None
+            )
         self.started = perf_counter()
         self.prior_seconds = prior["elapsed_seconds"] if prior else 0
         self.search_calls = prior["search_calls"] if prior else 0
@@ -179,6 +186,7 @@ class RunBudget:
             max_seconds=self.max_seconds,
             recommended_tokens=self.recommended_tokens,
             recommended_seconds=self.recommended_seconds,
+            recommendation=self.recommendation,
             max_search_calls=self.settings.max_search_calls,
             max_review_attempts=self.max_review_attempts,
             recommended_review_attempts=self.recommended_review_attempts,

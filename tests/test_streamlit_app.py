@@ -64,12 +64,12 @@ def test_long_video_shows_chapters_and_proportional_timeline():
     next(widget for widget in app.number_input if widget.label == "视频时长（秒）").set_value(
         300
     ).run()
-    assert any("210,000 Token / 780 秒" in item.value for item in app.caption)
+    assert any("162,500 Token / 485 秒" in item.value for item in app.caption)
     button(app, "开始生产").click().run()
     assert not app.exception
     assert app.session_state.record["status"] == "succeeded"
     budget = app.session_state.record["execution"]["budget"]
-    assert (budget["max_tokens"], budget["max_seconds"]) == (210_000, 780)
+    assert (budget["max_tokens"], budget["max_seconds"]) == (162_500, 485)
     assert any("分段大纲 · 5 段" == item.label for item in app.expander)
     assert "符合目标时长" in html(app)
     selectbox(app, "查看章节").select(4).run()
@@ -83,15 +83,15 @@ def test_1800_second_console_shows_budget_and_groups_storyboard(monkeypatch):
     duration = next(widget for widget in app.number_input if widget.label == "视频时长（秒）")
     assert duration.proto.max == 1800
     duration.set_value(1800).run()
-    assert any("960,000 Token / 3780 秒" in item.value for item in app.caption)
+    assert any("859,500 Token / 1994 秒" in item.value for item in app.caption)
     next(widget for widget in app.number_input if widget.label == "Run Token 上限").set_value(
         800000
     ).run()
-    assert any("800,000 Token / 3780 秒" in item.value for item in app.caption)
+    assert any("800,000 Token / 1994 秒" in item.value for item in app.caption)
     button(app, "开始生产").click().run()
     assert not app.exception
     budget = app.session_state.record["execution"]["budget"]
-    assert (budget["max_tokens"], budget["max_seconds"]) == (800_000, 3780)
+    assert (budget["max_tokens"], budget["max_seconds"]) == (800_000, 1994)
     selectbox(app, "查看章节").select(29).run()
     assert not app.exception and "30:00" in html(app)
     assert sum(item.label.startswith("镜头 ") for item in app.expander) < 15
@@ -148,6 +148,9 @@ def test_review_controls_and_stagnation_reason(monkeypatch):
     assert any("当前审核轮已用 2 / 4 次 · 剩余 2 次" in item.value for item in app.caption)
     assert any("已完成内容修订 1 次 · 结构化输出重试 0 次" in c.value for c in app.caption)
     assert any("等待人工处理 · 审核未收敛" in item.value for item in app.warning)
+    assert any("阻断 1" in item.value for item in app.caption)
+    assert any("Critical · 1" in item.value for item in app.markdown)
+    assert any("ISSUE-001 · OPEN" in item.value for item in app.text)
     assert len([item for item in app.get("download_button") if "候选稿" in item.proto.label]) == 2
 
 
@@ -214,6 +217,48 @@ def test_schema_error_shows_retry_fields_and_keeps_candidate(monkeypatch):
     assert matches[0]["失败字段"].tolist() == ["exit_context"] * 3
     assert matches[0]["校验原因"].tolist() == ["缺少必填字段"] * 3
     assert len([item for item in app.get("download_button") if "候选稿" in item.proto.label]) == 2
+    assert any(item.label == "下载降级交付 ZIP" for item in app.get("download_button"))
+
+
+def test_output_truncation_keeps_third_draft_and_review_downloads(monkeypatch):
+    class TruncatedThirdReview(MockModel):
+        async def ainvoke(self, role, schema, payload):
+            if role == "review" and payload["script"]["revision"] == 3:
+                # The raw adapter return can also expose finish_reason without the SDK exception.
+                return ModelReply(
+                    None,
+                    AIMessage(
+                        content='{"dimensions":[',
+                        response_metadata={"finish_reason": "length"},
+                    ),
+                    None,
+                )
+            return self.output(role, payload)
+
+    build = workflow.build_services
+    monkeypatch.setattr(
+        workflow,
+        "build_services",
+        lambda settings, **_: build(settings, backend=TruncatedThirdReview("always_reject")),
+    )
+    monkeypatch.setenv("MAX_REVIEW_ATTEMPTS", "5")
+    monkeypatch.setenv("MAX_MODEL_ATTEMPTS", "2")
+    app = AppTest.from_file(str(ROOT / "streamlit_app.py"), default_timeout=20).run()
+    button(app, "开始生产").click().run()
+    assert not app.exception
+    record = app.session_state.record
+    assert record["status"] == "failed"
+    assert record["delivery"]["reason"] == "output_truncated"
+    assert record["delivery"]["draft"]["revision"] == 3
+    assert record["delivery"]["draft"]["review_status"] == "UNREVIEWED"
+    assert [row["script_revision"] for row in record["reviews"]] == [1, 2]
+    assert len(record["scripts"]) == 3 and record["best_candidate"]
+    checks = [
+        row for row in record["execution"]["calls"] if row["outcome"] == "output_truncated_error"
+    ]
+    assert [row["attempt"] for row in checks] == [1, 2]
+    assert any(item.label == "下载降级交付 ZIP" for item in app.get("download_button"))
+    assert len([item for item in app.get("download_button") if "候选稿" in item.label]) == 2
 
 
 def test_review_budget_stop_has_a_distinct_label(monkeypatch):
@@ -246,6 +291,9 @@ def test_review_budget_stop_has_a_distinct_label(monkeypatch):
     assert not app.exception
     assert app.session_state.record["execution"]["budget"]["termination_node"] == "review"
     assert any("资源预算终止 · review" in item.value for item in app.warning)
+    assert any("Token 预检未通过，请求未发送" in item.value for item in app.text)
+    assert any("V2 · 未完成审核" in item.value for item in app.text)
+    assert any(item.label == "下载降级交付 ZIP" for item in app.get("download_button"))
     assert "Review <strong>Token 预算停机" in html(app)
     assert "Review <strong>失败" not in html(app)
     assert any("第 1 次 · 脚本 V1 · 退回修改" == item.label for item in app.expander)

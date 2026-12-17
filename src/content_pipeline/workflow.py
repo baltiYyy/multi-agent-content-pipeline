@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from .agents import best_rejected_candidate, check_script_rules
 from .budget import BudgetExceeded, BudgetPreview, RunBudget, run_budget
+from .budget_delivery import budget_delivery
 from .config import Settings
 from .models import (
     ContentRequest,
@@ -43,7 +44,7 @@ PLATFORM_NODES = {"douyin": "抖音", "xiaohongshu": "小红书", "bilibili": "B
 Progress = Callable[[str, str], None]
 REVIEW_STOP_MESSAGES = {
     "review_limit": "已达到本轮自动审核次数上限。",
-    "review_stalled": "连续两次审核的严重问题实质相同，未检测到改善。",
+    "review_stalled": "连续两轮的阻断问题及等级相同，未核实有问题得到解决。",
 }
 
 
@@ -261,6 +262,7 @@ class ContentPipeline:
                 state["topic"],
                 state["script"],
                 state["review_attempts"] + 1,
+                history=state["reviews"],
             )
             cycle = state["review_in_cycle"] + 1
             stop: ReviewStop | None = None
@@ -269,9 +271,7 @@ class ContentPipeline:
             if review.status == "REJECT" and not budget_failure:
                 if cycle >= state["review_limit"]:
                     stop = "review_limit"
-                elif cycle >= 2 and review_stalled(
-                    state["reviews"][-1], state["scripts"][-2], review, state["script"]
-                ):
+                elif cycle >= 2 and review_stalled(state["reviews"][-1], review):
                     stop = "review_stalled"
             if review.status == "REJECT" and not stop and not budget_failure:
                 tasks = [
@@ -550,7 +550,7 @@ class ContentPipeline:
         value,
         config,
         *,
-        duration_seconds: int,
+        request: ContentRequest,
         previous: dict | None,
         notify: Progress | None,
         budget_preview: BudgetPreview | None,
@@ -565,7 +565,8 @@ class ContentPipeline:
         budget = RunBudget(
             self.settings,
             previous["budget"] if previous else None,
-            duration_seconds=duration_seconds,
+            duration_seconds=request.duration_seconds,
+            platform_count=len(request.platforms),
             preview=budget_preview,
         )
         budget_token = run_budget.set(budget)
@@ -593,11 +594,11 @@ class ContentPipeline:
             self._active_runs.remove(run_id)
         settings = self.settings
         finished = utc_now()
-        budget_report = budget.report().model_dump(mode="json")
+        budget_report = budget.report()
         execution = {
             "started_at": previous["started_at"] if previous else started.isoformat(),
             "finished_at": finished.isoformat(),
-            "elapsed_seconds": budget_report["elapsed_seconds"],
+            "elapsed_seconds": budget_report.elapsed_seconds,
             **self.services.model_info,
             "search_mode": settings.search_mode,
             "search_provider": (
@@ -606,13 +607,16 @@ class ContentPipeline:
                 else ("tavily" if settings.search_mode == "tavily" else "synthetic_fixture")
             ),
             "calls": calls,
-            "budget": budget_report,
+            "budget": budget_report.model_dump(mode="json"),
         }
         if state.get("status") == "awaiting_human":
             self._pending_execution[run_id] = execution
         else:
             self._pending_execution.pop(run_id, None)
-        return {**state, "execution": execution}
+        result = {**state, "execution": execution}
+        if delivery := budget_delivery(state, budget_report):
+            result["delivery"] = delivery.model_dump(mode="json")
+        return result
 
     async def run(
         self,
@@ -622,7 +626,9 @@ class ContentPipeline:
         notify: Progress | None = None,
         budget_preview: BudgetPreview | None = None,
     ):
-        recommendation = self.settings.recommended_budget(request.duration_seconds)
+        recommendation = self.settings.recommended_budget(
+            request.duration_seconds, len(request.platforms)
+        )
         limit = self.settings.effective_budget(recommendation).review_attempts
         state = initial_state(request, run_id, limit)
         config = self._config(state["run_id"], limit)
@@ -631,7 +637,7 @@ class ContentPipeline:
         return await self._execute(
             state,
             config,
-            duration_seconds=request.duration_seconds,
+            request=request,
             previous=None,
             notify=notify,
             budget_preview=budget_preview,
@@ -653,7 +659,7 @@ class ContentPipeline:
         return await self._execute(
             Command(resume=decision.model_dump()),
             self._config(run_id, snapshot.values["review_limit"]),
-            duration_seconds=snapshot.values["request"].duration_seconds,
+            request=snapshot.values["request"],
             previous=self._pending_execution.get(run_id),
             notify=notify,
             budget_preview=budget_preview,

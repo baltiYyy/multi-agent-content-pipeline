@@ -54,7 +54,10 @@ async def test_reject_then_revise_preserves_feedback(settings):
     assert [r.status for r in state["reviews"]] == ["REJECT", "PASS"]
     assert [s.revision for s in state["scripts"]] == [1, 2]
     calls = [payload for role, payload in backend.calls if role == "script"]
-    assert calls[1]["review_feedback"]["suggestions"] == state["reviews"][0].suggestions
+    feedback = calls[1]["review_feedback"]
+    assert feedback["issues"] == state["reviews"][0].issues
+    assert feedback["blockers"][0]["id"] == state["reviews"][0].issue_changes[0].issue_id
+    assert "suggestions" not in feedback
     assert calls[1]["previous_script"]["shots"] == [
         shot.model_dump() for shot in state["scripts"][0].shots
     ]
@@ -146,7 +149,8 @@ async def test_advisory_support_still_rejects_scores_and_rule_violations(setting
         ContentRequest(category="科技"),
     )
     assert result["status"] == "failed"
-    assert result["review_attempts"] == 3
+    assert result["review_attempts"] == 2
+    assert result["review_stop_reason"] == "review_stalled"
     assert all(r.status == "REJECT" for r in result["reviews"])
     assert result["distribution"] is None
 
@@ -233,7 +237,10 @@ async def test_human_cannot_override_deterministic_rule_failure(settings):
                 data["title"] = "偏题标题"
             return data
 
-    pipeline, state = await paused_pipeline(settings, OffTopic())
+    pipeline = ContentPipeline(settings, backend=OffTopic())
+    state = await pipeline.run(ContentRequest(category="科技"))
+    assert state["status"] == "awaiting_human"
+    assert state["review_stop_reason"] == "review_stalled"
     result = await pipeline.resume(state["run_id"], {"action": "approve", "reviewer": "mentor"})
     assert result["status"] == "failed"
     assert result["errors"][-1].kind == "schema"

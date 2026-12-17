@@ -41,7 +41,8 @@ INSTRUCTIONS = {
         "topic.core_idea中的草拟分镜和行业背景不是必须全部使用，不能为保留信息而超量口播。"
         "示意界面用画面内常驻标记和一句简短口播说明；不要每镜重复长免责声明。"
         "若有 previous_script、review_feedback 或 human_feedback，落实当前修改，保留原选题。"
-        "修订优先解决最新审核中的阻断问题，保留已经修好的部分；"
+        "只强制修复 Critical 与 Major，保留正确镜头、已有事实、引用与叙事顺序。"
+        "依据不足时删去无证据的细节或收窄结论，区分引用、示意和推测。"
         "新增任何一句台词后，必须重新核算所有镜头字数和总时长，禁止只修某镜却令其他镜超限。"
     ),
     "script_outline": (
@@ -66,6 +67,9 @@ INSTRUCTIONS = {
         "如有 previous_shots 和修改意见，仅用原镜头编号定位。"
         "来源 ID 集中填 factual_source_ids，不在单镜增加 via、evidence 或其他字段。"
         "只处理当前段的阻断问题，保留正确镜头、段长和与前后段的衔接。"
+        "证据不足时收窄结论，保留有证据的事实、无关台词、画面与来源。"
+        "若 review_feedback.blockers 精确定位到镜头，只修改其所列原镜头；"
+        "镜头数量与其他镜头的所有字段必须保持原样，局部调整不得改变段落总秒数。"
         "next_entry 如有内容，是保留的下一段开场台词，本段结尾须兼容它。"
         "exit_context 简记本段结尾已发生的动作、已交代的事实和下一段要承接的线索。"
     ),
@@ -76,14 +80,20 @@ INSTRUCTIONS = {
         "无依据事实和不当内容。来源分类见 evidence.source_type 和 source_types。"
         "逐项对照 evidence，区分来源自述、推测、已验证结果。长脚本还需核查跨章节连续性。"
         "检查展示建议是否可执行；检查是否用夸张措辞暗示普遍结果。"
-        "低于输入 threshold、存在事实风险或需修改时，"
-        "issues 和 suggestions 必须具体；无阻断问题时issues为空。模拟来源不可当真实证据。"
-        "issues只列需要修复的实质问题，必须与当前脚本和来源证据对应。"
-        "将影响事实准确性、安全或授权的严重问题逐字也写入critical_issues，无则返回空数组。"
-        "dimensions中六个指定名称各出现一次，score 为整数。"
-        "评分达标、无阻断问题时issues为空；可选润色可以放在suggestions并注明可选，"
-        "不要把后续可能裁剪、推广效果猜测或已修复的问题重复列为当前错误。"
-        "这是工程默认评估规则，不是导师正式标准。"
+        "审核的是当前稿能否交付。按实际影响分级，并给出处、当前镜头原话或可复核的具体依据。"
+        "Critical包括虚构事实、严重安全风险或与来源明显矛盾的关键断言。"
+        "Major包括核心结论无支持、重大逻辑错误、核心需求未满足或难以拍摄交付。"
+        "Minor是现稿可交付时的风格、措辞、非关键节奏或补充建议，不要求改稿。"
+        "每条issues按顺序填一条issue_grades，包含severity、kind和简短evidence。"
+        "Critical由issue_grades记录，省略critical_issues；可选项写一次，勿在suggestions重复。"
+        "六维各出现一次，score为整数。每维依据写一短句。仅有Minor时按可交付质量评分。"
+        "先核验prior_blockers，再检查新增或遗漏的问题。相同问题写此前prior_id，不因改措辞换ID。"
+        "仍存在的问题继续列入issues，相同阻断问题不得仅改为Minor。"
+        "确认修复时，verified_resolutions填issue_id和证据，"
+        "用「」逐字引用当前画面或口播中的短原句并解释为何修复；删除错误时引用保留或替换的原句。"
+        "每个旧ID至多一条结论，勿输出旧审核记录。窗口无法核验时保留该问题。"
+        "定位issues用issue_locations，编号从1开始；可定位到具体镜头就填全片镜头号。"
+        "模拟来源不可当真实证据。"
     ),
     "distribution": (
         "你是分发 Agent。仅生成输入 platform 的运营适配方案。"
@@ -104,10 +114,9 @@ INSTRUCTIONS["script_segment_timing"] = (
 )
 
 INSTRUCTIONS["review_long"] = INSTRUCTIONS["review"] + (
-    "对每条必须修复的 issues，填 issue_locations，issue_number 按 issues 从1编号。"
     "局部口播、画面或事实表述填 local，并列出涉及的全片镜头号或章节号。"
     "只有必须改变整体叙事顺序或贯穿全片的事实基础时填 global。"
-    "可选建议不参与定位。证据若有省略，只判定给出的片段能支持的说法。"
+    "证据若有省略，只判定给出的片段能支持的说法。"
     "review_scope 为 window 时，逐镜核验当前窗口，不猜测未提供的其他镜头。"
     "为 global_consistency 时，核对全片承诺与章节交付、相邻段衔接、术语及事实基础一致性。"
     "此时 shots 未提供，逐镜事实核验由各窗口承担。"

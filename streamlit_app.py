@@ -10,14 +10,16 @@ from pydantic import ValidationError
 from content_pipeline.config import MAX_REVIEW_ATTEMPTS, MIN_VIDEO_SECONDS, Settings
 from content_pipeline.deliverables import (
     ASSET_COLUMNS,
+    budget_delivery_files,
     candidate_files,
+    delivery_details,
     material_rows,
     production_files,
     production_zip,
     storyboard_rows,
     timecode,
 )
-from content_pipeline.models import ContentRequest, HumanDecision, ScriptResult
+from content_pipeline.models import BudgetDelivery, ContentRequest, HumanDecision, ScriptResult
 from content_pipeline.run_data import (
     AGENT_NAMES,
     elapsed_seconds,
@@ -257,13 +259,13 @@ def sidebar_controls():
                 if maximum
                 else DEFAULT_TASK.duration_seconds,
             )
-            if defaults is not None:
-                recommendation = defaults.recommended_budget(duration)
+            platforms = st.multiselect("分发平台", DEFAULT_TASK.platforms, DEFAULT_TASK.platforms)
+            if defaults is not None and platforms:
+                recommendation = defaults.recommended_budget(duration, len(platforms))
                 st.caption(
                     f"自动推荐预算 · {recommendation.tokens:,} Token / "
                     f"{recommendation.seconds:g} 秒"
                 )
-            platforms = st.multiselect("分发平台", DEFAULT_TASK.platforms, DEFAULT_TASK.platforms)
             model_col, search_col = st.columns(2, gap="small")
             llm = model_col.selectbox("LLM 模式", ["Mock", "Real"])
             search = search_col.selectbox("搜索模式", ["Mock", "Tavily"])
@@ -298,7 +300,7 @@ def sidebar_controls():
                     placeholder="自动",
                     help="留空时先使用 MAX_REVIEW_ATTEMPTS 配置，否则按视频时长推荐。",
                 )
-                if defaults is not None:
+                if defaults is not None and platforms:
                     limits = defaults.effective_budget(
                         recommendation,
                         tokens=max_tokens,
@@ -309,6 +311,16 @@ def sidebar_controls():
                         f"每轮推荐 {recommendation.review_attempts} 次 · "
                         f"本次采用 {limits.review_attempts} 次"
                     )
+                    plan = recommendation.plan
+                    if plan.method == "chapter_costs":
+                        st.caption(
+                            f"预计 {plan.estimated_chapters} 章 · "
+                            f"首轮审核约 {plan.estimated_review_calls} 次调用 · "
+                            f"{plan.platforms} 个平台"
+                            + (" · 历史样本范围外推" if plan.extrapolated else "")
+                        )
+                    else:
+                        st.caption("沿用已配置的旧版线性推荐")
                 review_slot = st.empty()
             with st.expander("Mock 审核演示"):
                 scenario = st.selectbox(
@@ -320,7 +332,7 @@ def sidebar_controls():
                         "always_reject": "退回至人工审核",
                     }.get,
                 )
-            if defaults is not None:
+            if defaults is not None and platforms:
                 st.caption(f"本次上限 · {limits.tokens:,} Token / {limits.seconds:g} 秒")
             submitted = st.button("开始生产", type="primary", width="stretch")
         st.divider()
@@ -391,7 +403,7 @@ def execute(slot, review_slot, pipeline, *, request=None, pending=None, decision
     else:
         settings = pipeline.settings
         review_cap = settings.effective_budget(
-            settings.recommended_budget(request.duration_seconds)
+            settings.recommended_budget(request.duration_seconds, len(request.platforms))
         ).review_attempts
         reviews_used = 0
     draw_progress(slot, events, platforms, state="running")
@@ -788,8 +800,34 @@ def show_reviews(record):
                         for item in review["dimensions"]
                     )
                 )
+            changes = review.get("issue_changes", [])
+            if changes:
+                active = [item for item in changes if item["state"] != "RESOLVED"]
+                blockers = sum(item["blocking"] for item in active)
+                resolved = len(changes) - len(active)
+                regressed = sum(item["state"] == "REGRESSED" for item in active)
+                new = sum(item["first_revision"] == review["script_revision"] for item in active)
+                st.caption(
+                    f"阻断 {blockers} · 本轮解决 {resolved} · 新发现 {new} · 回归 {regressed}"
+                )
+                for severity in ("Critical", "Major", "Minor"):
+                    group = [item for item in active if item["severity"] == severity]
+                    if group:
+                        st.markdown(f"**{severity} · {len(group)}**")
+                        for item in group:
+                            st.text(f"{item['issue_id']} · {item['state']} · {item['description']}")
+                if resolved:
+                    with st.expander("已解决问题及核验依据"):
+                        for item in changes:
+                            if item["state"] == "RESOLVED":
+                                st.text(f"{item['issue_id']} · {item['description']}")
+                                st.text(item["evidence"])
             sections = []
             for key, label in (("issues", "问题"), ("suggestions", "修改建议")):
+                if key == "issues" and changes:
+                    continue
+                if key == "suggestions" and review["status"] == "PASS":
+                    label = "可选优化建议"
                 items = "".join(f"<li>{escape(item)}</li>" for item in review[key])
                 details = f"<ul>{items}</ul>" if items else "<p>无</p>"
                 sections.append(f'<div class="pipeline-note {key}"><h4>{label}</h4>{details}</div>')
@@ -1009,6 +1047,42 @@ def show_metrics(record):
         )
 
 
+def show_budget_delivery(record):
+    delivery = BudgetDelivery.model_validate(record["delivery"])
+    with st.container(border=True):
+        st.subheader("降级交付")
+        for line in delivery_details(delivery):
+            st.text(line)
+        if draft := record.get("partial_script") or record.get("script"):
+            with st.expander(f"草稿 V{draft['revision']} 预览"):
+                st.text(draft["title"])
+                for shot in draft["shots"][:3]:
+                    st.text(f"镜头 {shot['shot_number']} · {shot['dialogue']}")
+                st.caption("完整稿件与现有分镜可从下方 ZIP 下载。")
+        if delivery.draft and delivery.draft.review_attempt:
+            review = next(
+                item
+                for item in record["reviews"]
+                if item["attempt"] == delivery.draft.review_attempt
+            )
+            with st.expander("当前完整稿对应审核意见"):
+                st.text(review["overall_reason"])
+                for issue in (*review["issues"], *review["suggestions"]):
+                    st.text(f"• {issue}")
+        if delivery.best_candidate:
+            candidate = delivery.best_candidate
+            st.caption(
+                f"最佳未通过稿 V{candidate.script_revision} · 第 {candidate.review_attempt} 次审核"
+            )
+        st.download_button(
+            "下载降级交付 ZIP",
+            production_zip(budget_delivery_files(record)),
+            file_name="content_pipeline.incomplete.zip",
+            mime="application/zip",
+            on_click="ignore",
+        )
+
+
 def show_results(record):
     title, download = st.columns([3, 1], gap="small", vertical_alignment="center")
     with title:
@@ -1030,11 +1104,33 @@ def show_results(record):
         st.warning(f"资源预算终止 · {node} · {reason}。已完成的产物可在分镜与审核页查看。")
         if record.get("best_candidate"):
             st.info("可下载最佳未通过稿及关联审核意见，交由人工处理。")
+    if record.get("delivery"):
+        show_budget_delivery(record)
     for error in record.get("errors", []):
         if error["kind"] in REVIEW_STOP_MESSAGES:
             st.warning(f"{LABELS[error['kind']][0]} · {error['message']}")
         elif error["kind"] not in BUDGET_REASONS:
             st.error(f"{error['node']} · {error['message']}（{error['attempts']} 次）")
+        if error["kind"] == "output_truncated":
+            truncated = [
+                call for call in execution_calls(record) if call.get("finish_reason") == "length"
+            ]
+            if truncated:
+                st.dataframe(
+                    [
+                        {
+                            "任务": call["task"],
+                            "尝试": call["attempt"],
+                            "单次输出上限": metric_value(call.get("output_token_limit")),
+                            "输出 Token": metric_value(call.get("output_tokens")),
+                            "推理 Token": metric_value(call.get("reasoning_tokens")),
+                            "结束原因": "length",
+                        }
+                        for call in truncated
+                    ],
+                    hide_index=True,
+                    width="stretch",
+                )
         if error["kind"] == "schema":
             failed = [
                 call
